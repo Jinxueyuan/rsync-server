@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build worker and publish release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build web dashboard
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install worker-build
+        run: cargo install worker-build --locked
+
+      - name: Build worker bundle
+        run: worker-build --release
+
+      - name: Package release bundle
+        run: |
+          mkdir -p dist
+          zip -r "dist/rsync-server-${GITHUB_REF_NAME}.zip" \
+            build/index.js \
+            build/index_bg.js \
+            build/index_bg.wasm \
+            build/worker \
+            public \
+            migrations \
+            wrangler.jsonc
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "rsync-server ${{ github.ref_name }}"
+          generate_release_notes: true
+          files: dist/rsync-server-${{ github.ref_name }}.zip
+          fail_on_unmatched_files: true
