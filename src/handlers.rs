@@ -693,6 +693,40 @@ fn validate_key_envelope(envelope: &KeyEnvelope) -> ApiResult<()> {
     Ok(())
 }
 
+/// Vault names must be unique per user among non-deleted vaults.
+async fn ensure_unique_vault_name(
+    db: &d1::D1Database,
+    user_id: &str,
+    name: &str,
+    exclude_vault_id: Option<&str>,
+) -> ApiResult<()> {
+    #[derive(Deserialize)]
+    struct ExistsRow {
+        x: i64,
+    }
+    let (sql, bind) = match exclude_vault_id {
+        Some(id) => (
+            "SELECT 1 AS x FROM vaults WHERE user_id = ?1 AND deleted_at IS NULL AND name = ?2 AND id != ?3 LIMIT 1",
+            vec![js(user_id), js(name), js(id)],
+        ),
+        None => (
+            "SELECT 1 AS x FROM vaults WHERE user_id = ?1 AND deleted_at IS NULL AND name = ?2 LIMIT 1",
+            vec![js(user_id), js(name)],
+        ),
+    };
+    let row = db
+        .prepare(sql)
+        .bind(&bind)
+        .map_err(db_err)?
+        .first::<ExistsRow>(None)
+        .await
+        .map_err(db_err)?;
+    if row.is_some() {
+        return Err(ApiError::new(409, "name_conflict", "vault name already exists"));
+    }
+    Ok(())
+}
+
 async fn create_vault(mut req: Request, env: &Env) -> ApiResult<Response> {
     let auth = authenticate(&req, env).await?;
     let body: CreateVaultRequest = parse_body(&mut req).await?;
@@ -722,6 +756,7 @@ async fn create_vault(mut req: Request, env: &Env) -> ApiResult<Response> {
     let kdf_params_json = serde_json::to_string(&envelope.kdf_params)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let db = env.d1("DB").map_err(db_err)?;
+    ensure_unique_vault_name(&db, &auth.user_id, &name, None).await?;
     db.prepare(
         "INSERT INTO vaults (id, user_id, name, kdf_algorithm, kdf_salt, kdf_params_json, \
          wrapped_vault_key, wrap_nonce, key_version, used_bytes, current_bytes, history_bytes, \
@@ -812,6 +847,7 @@ async fn patch_vault(mut req: Request, env: &Env, vault_id: &str) -> ApiResult<R
         max_versions = m;
     }
     let db = env.d1("DB").map_err(db_err)?;
+    ensure_unique_vault_name(&db, &auth.user_id, &name, Some(vault_id)).await?;
     db.prepare(
         "UPDATE vaults SET name = ?1, retention_days = ?2, max_versions = ?3 WHERE id = ?4",
     )
