@@ -1,0 +1,122 @@
+export interface ApiErrorBody {
+  error: { code: string; message: string; details?: Record<string, unknown> }
+}
+
+export class ApiError extends Error {
+  status: number
+  code: string
+  details?: Record<string, unknown>
+
+  constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
+    super(message)
+    this.status = status
+    this.code = code
+    this.details = details
+  }
+}
+
+let onSessionRevoked: (() => void) | null = null
+export function setSessionRevokedHandler(handler: () => void) {
+  onSessionRevoked = handler
+}
+
+async function rawRequest(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) }
+  if (init.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json'
+  return fetch('/api/v1' + path, {
+    ...init,
+    headers,
+    credentials: 'include',
+  })
+}
+
+export async function api<T>(path: string, init: RequestInit = {}, retry = true): Promise<T> {
+  let resp = await rawRequest(path, init)
+  if (resp.status === 401 && retry && !path.startsWith('/auth/')) {
+    const refreshed = await rawRequest('/auth/refresh', { method: 'POST', body: '{}' })
+    if (refreshed.ok) {
+      resp = await rawRequest(path, init)
+    } else {
+      let err: ApiErrorBody | null = null
+      try {
+        err = await refreshed.json()
+      } catch {
+        // ignore
+      }
+      if (err?.error.code === 'session_revoked') onSessionRevoked?.()
+      throw new ApiError(401, err?.error.code ?? 'session_revoked', err?.error.message ?? '会话已失效')
+    }
+  }
+  if (!resp.ok) {
+    let parsed: ApiErrorBody | null = null
+    try {
+      parsed = await resp.json()
+    } catch {
+      // ignore
+    }
+    const err = new ApiError(
+      resp.status,
+      parsed?.error.code ?? `http_${resp.status}`,
+      parsed?.error.message ?? resp.statusText,
+      parsed?.error.details
+    )
+    if (err.code === 'session_revoked') onSessionRevoked?.()
+    throw err
+  }
+  if (resp.status === 204) return undefined as T
+  const text = await resp.text()
+  return (text ? JSON.parse(text) : undefined) as T
+}
+
+export interface UserDto {
+  id: string
+  email: string
+  quota_bytes: number
+}
+
+export interface VaultDto {
+  id: string
+  name: string
+  key_version: number
+  used_bytes: number
+  current_bytes: number
+  history_bytes: number
+  reclaiming_bytes: number
+  file_count: number
+  version_count: number
+  retention_days: number
+  max_versions: number
+  last_synced_at: number | null
+  created_at: number
+}
+
+export interface DashboardResponse {
+  total_used_bytes: number
+  total_current_bytes: number
+  total_history_bytes: number
+  total_reclaiming_bytes: number
+  quota_bytes: number
+  vaults: VaultDto[]
+}
+
+export interface SessionDto {
+  id: string
+  device_id: string
+  device_name: string
+  platform: string
+  last_active_at: number
+  created_at: number
+  is_current: boolean
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${bytes} B`
+}
+
+export function formatTime(ms: number | null): string {
+  if (!ms) return '尚未同步'
+  return new Date(ms).toLocaleString('zh-CN', { hour12: false })
+}

@@ -1,0 +1,51 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "rsync-server",
+  "main": "build/worker/shim.mjs",
+  "compatibility_date": "2026-04-14",
+  "build": {
+    "command": "cargo install -q worker-build && worker-build --release"
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "sync-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "BLOBS",
+      "bucket_name": "sync-blobs"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SYNC_COORDINATOR",
+        "class_name": "SyncCoordinator"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SyncCoordinator"]
+    }
+  ],
+  "vars": {
+    "SYNC_TOKEN_TTL_SECONDS": "120",
+    "SOCKET_AUTH_SECONDS": "900",
+    "DEFAULT_RETENTION_DAYS": "30",
+    "DEFAULT_MAX_VERSIONS_PER_FILE": "30",
+    "JWT_SECRET": "dev-secret-change-me-in-production-9f2c1a7b",
+    "TURNSTILE_SECRET": ""
+  }
+}

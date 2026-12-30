@@ -1,0 +1,393 @@
+use crate::error::{ApiError, ApiResult};
+use crate::util::*;
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use worker::*;
+use worker::wasm_bindgen::JsValue;
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const ACCESS_TTL_SECONDS: i64 = 900;
+pub const REFRESH_TTL_SECONDS: i64 = 30 * 24 * 3600;
+pub const PBKDF2_ITERATIONS: u32 = 100_000;
+
+pub fn env_str(env: &Env, key: &str, default: &str) -> String {
+    env.var(key)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|_| default.to_string())
+}
+
+pub fn env_i64(env: &Env, key: &str, default: i64) -> i64 {
+    env_str(env, key, &default.to_string())
+        .parse::<i64>()
+        .unwrap_or(default)
+}
+
+pub fn jwt_secret(env: &Env) -> String {
+    env_str(env, "JWT_SECRET", "dev-secret-change-me-in-production-9f2c1a7b")
+}
+
+// ---------------------------------------------------------------------------
+// PBKDF2-SHA256 via Workers native Web Crypto API
+// ---------------------------------------------------------------------------
+
+async fn subtle_derive_bits(password: &str, salt: &[u8], iterations: u32) -> ApiResult<Vec<u8>> {
+    use js_sys::{Array, Function, Object, Reflect, Uint8Array};
+    use js_sys::futures::JsFuture;
+    use wasm_bindgen::{JsCast, JsValue};
+
+    let map_js = |_e: JsValue| ApiError::internal("web crypto operation failed");
+
+    let global = js_sys::global();
+    let crypto = Reflect::get(&global, &JsValue::from_str("crypto")).map_err(map_js)?;
+    let subtle = Reflect::get(&crypto, &JsValue::from_str("subtle")).map_err(map_js)?;
+    let import_key = Reflect::get(&subtle, &JsValue::from_str("importKey"))
+        .map_err(map_js)?
+        .dyn_into::<Function>()
+        .map_err(|_| ApiError::internal("importKey missing"))?;
+    let derive_bits = Reflect::get(&subtle, &JsValue::from_str("deriveBits"))
+        .map_err(map_js)?
+        .dyn_into::<Function>()
+        .map_err(|_| ApiError::internal("deriveBits missing"))?;
+
+    let key_alg = Object::new();
+    Reflect::set(&key_alg, &"name".into(), &"PBKDF2".into()).map_err(map_js)?;
+    let usages = Array::new();
+    usages.push(&"deriveBits".into());
+    let key_data = JsValue::from(Uint8Array::from(password.as_bytes()));
+    let promise = import_key
+        .call5(
+            &subtle,
+            &JsValue::from_str("raw"),
+            &key_data,
+            &key_alg,
+            &JsValue::FALSE,
+            &usages,
+        )
+        .map_err(map_js)?;
+    let key = JsFuture::from(promise.dyn_into::<js_sys::Promise>().map_err(|_| ApiError::internal("importKey did not return promise"))?)
+        .await
+        .map_err(map_js)?;
+
+    let params = Object::new();
+    Reflect::set(&params, &"name".into(), &"PBKDF2".into()).map_err(map_js)?;
+    let salt_js = JsValue::from(Uint8Array::from(salt));
+    Reflect::set(&params, &"salt".into(), &salt_js).map_err(map_js)?;
+    Reflect::set(&params, &"iterations".into(), &JsValue::from(iterations)).map_err(map_js)?;
+    Reflect::set(&params, &"hash".into(), &"SHA-256".into()).map_err(map_js)?;
+
+    let promise = derive_bits
+        .call3(&subtle, &params, &key, &JsValue::from(256u32))
+        .map_err(map_js)?;
+    let result = JsFuture::from(promise.dyn_into::<js_sys::Promise>().map_err(|_| ApiError::internal("deriveBits did not return promise"))?)
+        .await
+        .map_err(map_js)?;
+    let bytes = Uint8Array::new(&result);
+    Ok(bytes.to_vec())
+}
+
+pub async fn hash_password(password: &str) -> ApiResult<String> {
+    let salt = random_bytes(16);
+    let hash = subtle_derive_bits(password, &salt, PBKDF2_ITERATIONS).await?;
+    Ok(format!(
+        "pbkdf2_sha256${}${}${}",
+        PBKDF2_ITERATIONS,
+        b64u_encode(&salt),
+        b64u_encode(&hash)
+    ))
+}
+
+pub async fn verify_password(password: &str, stored: &str) -> bool {
+    let mut parts = stored.split('$');
+    let algo = parts.next().unwrap_or("");
+    let iterations = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let salt = parts.next().and_then(|s| b64u_decode(s).ok());
+    let expected = parts.next().and_then(|s| b64u_decode(s).ok());
+    if algo != "pbkdf2_sha256" || iterations == 0 {
+        return false;
+    }
+    let (Some(salt), Some(expected)) = (salt, expected) else {
+        return false;
+    };
+    match subtle_derive_bits(password, &salt, iterations).await {
+        Ok(actual) => constant_time_eq(&actual, &expected),
+        Err(_) => false,
+    }
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+// ---------------------------------------------------------------------------
+// JWT (HS256)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Claims {
+    pub sub: String,
+    pub sid: String,
+    pub dev: String,
+    pub typ: String,
+    pub iat: i64,
+    pub exp: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vlt: Option<String>,
+}
+
+fn sign_hs256(secret: &str, data: &str) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac");
+    mac.update(data.as_bytes());
+    b64u_encode(&mac.finalize().into_bytes())
+}
+
+pub fn sign_jwt(secret: &str, claims: &Claims) -> ApiResult<String> {
+    let header = serde_json::json!({"alg": "HS256", "typ": "JWT"});
+    let header_b64 = b64u_encode(
+        &serde_json::to_vec(&header).map_err(|e| ApiError::internal(e.to_string()))?,
+    );
+    let payload_b64 = b64u_encode(
+        &serde_json::to_vec(claims).map_err(|e| ApiError::internal(e.to_string()))?,
+    );
+    let signing_input = format!("{}.{}", header_b64, payload_b64);
+    let sig = sign_hs256(secret, &signing_input);
+    Ok(format!("{}.{}", signing_input, sig))
+}
+
+pub fn verify_jwt(token: &str, secret: &str, expected_typ: &str) -> Result<Claims, &'static str> {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 {
+        return Err("malformed token");
+    }
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    let expected_sig = sign_hs256(secret, &signing_input);
+    if !constant_time_eq(expected_sig.as_bytes(), parts[2].as_bytes()) {
+        return Err("bad signature");
+    }
+    let payload = b64u_decode(parts[1]).map_err(|_| "bad payload encoding")?;
+    let claims: Claims = serde_json::from_slice(&payload).map_err(|_| "bad claims")?;
+    if claims.typ != expected_typ {
+        return Err("wrong token type");
+    }
+    let now = now_ms() / 1000;
+    if claims.exp <= now {
+        return Err("token expired");
+    }
+    Ok(claims)
+}
+
+// ---------------------------------------------------------------------------
+// Session / request authentication
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct AuthContext {
+    pub user_id: String,
+    pub session_id: String,
+    pub device_id: String,
+    pub platform: String,
+    pub quota_bytes: i64,
+    pub via_cookie: bool,
+}
+
+fn check_origin(req: &Request) -> ApiResult<()> {
+    let origin = req
+        .headers()
+        .get("Origin")
+        .ok()
+        .flatten()
+        .ok_or_else(|| ApiError::forbidden("missing Origin header"))?;
+    let req_url = req
+        .url()
+        .map_err(|_| ApiError::internal("invalid request url"))?;
+    let origin_url = Url::parse(&origin).map_err(|_| ApiError::forbidden("invalid Origin header"))?;
+    if origin_url.host_str() != req_url.host_str() {
+        return Err(ApiError::forbidden("Origin does not match service domain"));
+    }
+    Ok(())
+}
+
+fn bearer_token(req: &Request) -> Option<String> {
+    req.headers()
+        .get("Authorization")
+        .ok()
+        .flatten()
+        .and_then(|v| {
+            let trimmed = v.trim();
+            trimmed
+                .strip_prefix("Bearer ")
+                .or_else(|| trimmed.strip_prefix("bearer "))
+                .map(|s| s.trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
+}
+
+pub fn extract_access_token(req: &Request) -> (Option<String>, bool) {
+    if let Some(tok) = bearer_token(req) {
+        return (Some(tok), false);
+    }
+    if let Some(cookie) = get_cookie(req, "access_token") {
+        return (Some(cookie), true);
+    }
+    (None, false)
+}
+
+pub async fn authenticate(req: &Request, env: &Env) -> ApiResult<AuthContext> {
+    let (token_opt, via_cookie) = extract_access_token(req);
+    let token = token_opt.ok_or_else(|| ApiError::unauthorized("missing access token"))?;
+    if via_cookie && req.method() != Method::Get && req.method() != Method::Head {
+        check_origin(req)?;
+    }
+    let secret = jwt_secret(env);
+    let claims =
+        verify_jwt(&token, &secret, "access").map_err(|e| ApiError::unauthorized(e.to_string()))?;
+
+    let db = env
+        .d1("DB")
+        .map_err(|e| ApiError::internal(format!("D1 binding error: {e}")))?;
+    let row = db
+        .prepare(
+            "SELECT s.id AS session_id, s.user_id AS user_id, s.device_id AS device_id, \
+             s.platform AS platform, s.revoked_at AS revoked_at, s.expires_at AS expires_at, \
+             u.quota_bytes AS quota_bytes \
+             FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?1",
+        )
+        .bind(&[
+            JsValue::from_str(&claims.sid),
+        ])
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .first::<SessionAuthRow>(None)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let Some(row) = row else {
+        return Err(ApiError::session_revoked("session not found"));
+    };
+    if row.revoked_at.is_some() || row.user_id != claims.sub {
+        return Err(ApiError::session_revoked("session revoked"));
+    }
+    Ok(AuthContext {
+        user_id: row.user_id,
+        session_id: row.session_id,
+        device_id: row.device_id,
+        platform: row.platform,
+        quota_bytes: row.quota_bytes,
+        via_cookie,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionAuthRow {
+    session_id: String,
+    user_id: String,
+    device_id: String,
+    platform: String,
+    revoked_at: Option<i64>,
+    #[allow(dead_code)]
+    expires_at: i64,
+    quota_bytes: i64,
+}
+
+pub async fn verify_turnstile(env: &Env, req: &Request, token: &str) -> ApiResult<()> {
+    if token.trim().is_empty() {
+        return Err(ApiError::bad_request("turnstile_token is required"));
+    }
+    let secret = env_str(env, "TURNSTILE_SECRET", "");
+    // Local development mode: when no Turnstile secret is configured, accept any non-empty token.
+    if secret.is_empty() || secret == "dev-bypass" {
+        return Ok(());
+    }
+    let form = format!(
+        "secret={}&response={}",
+        urlencode(&secret),
+        urlencode(token)
+    );
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post);
+    let mut headers = Headers::new();
+    headers
+        .set("Content-Type", "application/x-www-form-urlencoded")
+        .ok();
+    init.with_headers(headers);
+    init.with_body(Some(JsValue::from_str(&form)));
+    let remote_ip = req
+        .headers()
+        .get("CF-Connecting-IP")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let body_str = if remote_ip.is_empty() {
+        form
+    } else {
+        format!("{}&remoteip={}", form, urlencode(&remote_ip))
+    };
+    init.with_body(Some(JsValue::from_str(&body_str)));
+    let request = Request::new_with_init(
+        "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+        &init,
+    )
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut resp = Fetch::Request(request)
+        .send()
+        .await
+        .map_err(|_| ApiError::forbidden("turnstile verification failed"))?;
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| ApiError::forbidden("turnstile verification failed"))?;
+    if body.get("success").and_then(|v| v.as_bool()) == Some(true) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("turnstile verification failed"))
+    }
+}
+
+fn urlencode(input: &str) -> String {
+    let mut out = String::new();
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+pub fn set_auth_cookies(headers: &mut Headers, access_token: &str, refresh_token: &str) {
+    let access = format!(
+        "access_token={}; HttpOnly; Secure; SameSite=Lax; Path=/api/v1; Max-Age={}",
+        access_token, ACCESS_TTL_SECONDS
+    );
+    let refresh = format!(
+        "refresh_token={}; HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth; Max-Age={}",
+        refresh_token, REFRESH_TTL_SECONDS
+    );
+    let _ = headers.append("Set-Cookie", &access);
+    let _ = headers.append("Set-Cookie", &refresh);
+}
+
+pub fn clear_auth_cookies(headers: &mut Headers) {
+    let access = "access_token=; HttpOnly; Secure; SameSite=Lax; Path=/api/v1; Max-Age=0";
+    let refresh =
+        "refresh_token=; HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth; Max-Age=0";
+    let _ = headers.append("Set-Cookie", access);
+    let _ = headers.append("Set-Cookie", refresh);
+}
+
+pub fn new_refresh_token() -> String {
+    format!("rt_{}", b64u_encode(&random_bytes(32)))
+}
+
+pub fn refresh_token_hash(token: &str) -> String {
+    sha256_hex(token.as_bytes())
+}

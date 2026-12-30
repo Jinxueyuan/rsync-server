@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""End-to-end API + WebSocket smoke test against a local wrangler dev server.
+
+Run with:
+    uv run --no-project --with websockets python scripts/integration_test.py
+"""
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import random
+import string
+import sys
+import time
+import urllib.error
+import urllib.request
+
+BASE = os.environ.get("RSYNC_BASE_URL", "http://127.0.0.1:8787").rstrip("/")
+API = BASE + "/api/v1"
+ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def ulid() -> str:
+    ts = int(time.time() * 1000)
+    out = []
+    for i in range(26):
+        out.append(ALPHABET[0] if i == 0 else random.choice(ALPHABET))
+    # Valid Crockford base32 ULID-shaped identifier (server validates shape only).
+    return "".join(out)
+
+
+def b64u(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def request(method, path, body=None, token=None, headers=None, raw=None):
+    url = API + path
+    hdrs = dict(headers or {})
+    data = None
+    if raw is not None:
+        data = raw
+        hdrs.setdefault("Content-Type", "application/octet-stream")
+    elif body is not None:
+        data = json.dumps(body).encode()
+        hdrs.setdefault("Content-Type", "application/json")
+    if token:
+        hdrs["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            status = resp.status
+            payload = resp.read()
+            ct = resp.headers.get("Content-Type", "")
+            parsed = json.loads(payload) if "json" in ct and payload else payload
+            return status, parsed, dict(resp.headers)
+    except urllib.error.HTTPError as e:
+        payload = e.read()
+        try:
+            parsed = json.loads(payload)
+        except Exception:
+            parsed = payload
+        return e.code, parsed, dict(e.headers)
+
+
+def expect(cond, message):
+    if not cond:
+        print("FAIL:", message)
+        sys.exit(1)
+    print("ok:", message)
+
+
+def main():
+    email = f"user-{int(time.time())}-{random.randint(1000,9999)}@example.com"
+    device_id = "dev_" + ulid()
+    reg = {
+        "email": email,
+        "password": "LoginPassword123!",
+        "turnstile_token": "dev-bypass",
+        "device_id": device_id,
+        "device_name": "Integration Test",
+        "platform": "windows",
+    }
+    status, body, _ = request("POST", "/auth/register", reg)
+    expect(status == 201 and body["user"]["id"].startswith("usr_"), "register returns 201 with usr_ id")
+    access = body["access_token"]
+    refresh = body["refresh_token"]
+    session_id = body["session_id"]
+    expect(access and refresh and refresh.startswith("rt_"), "register returns access and refresh tokens")
+
+    status, body, _ = request("POST", "/auth/login", {**reg, "password": "wrong-password-123"})
+    expect(status == 401 and body["error"]["code"] == "unauthorized", "wrong password rejected with unauthorized")
+
+    status, body, _ = request("POST", "/auth/login", {**reg, "device_name": "Second Device"})
+    expect(status == 200, "login succeeds")
+    access2, refresh2 = body["access_token"], body["refresh_token"]
+
+    # Refresh rotation: old token fails and revokes the whole session.
+    status, body, _ = request("POST", "/auth/refresh", {"refresh_token": refresh2})
+    expect(status == 200 and body["refresh_token"] != refresh2, "refresh rotates refresh token")
+    refresh2_new = body["refresh_token"]
+    access2 = body["access_token"]
+    status, body, _ = request("POST", "/auth/refresh", {"refresh_token": refresh2})
+    expect(status == 401 and body["error"]["code"] == "session_revoked", "replayed refresh token revokes session")
+    status, body, _ = request("POST", "/auth/refresh", {"refresh_token": refresh2_new})
+    expect(status == 401 and body["error"]["code"] == "session_revoked", "revoked session cannot refresh")
+
+    # Sessions list / revoke.
+    status, body, _ = request("GET", "/auth/sessions", token=access)
+    expect(status == 200 and len(body["sessions"]) >= 1, "sessions listed")
+    current_session = next(s for s in body["sessions"] if s["is_current"])
+    expect(current_session["id"] == session_id, "current session marked correctly")
+
+    # Dashboard + vault creation.
+    status, body, _ = request("GET", "/dashboard/vaults", token=access)
+    expect(status == 200 and body["quota_bytes"] == 10737418240, "dashboard empty ok")
+
+    envelope = {
+        "kdf_algorithm": "argon2id",
+        "kdf_salt": b64u(os.urandom(32)),
+        "kdf_params": {"m_kib": 65536, "t": 3, "p": 1},
+        "wrapped_vault_key": b64u(os.urandom(48)),
+        "wrap_nonce": b64u(os.urandom(24)),
+        "key_version": 1,
+    }
+    status, vault, _ = request("POST", "/vaults", {"name": "Test Vault", "key_envelope": envelope}, token=access)
+    expect(status == 201 and vault["id"].startswith("vlt_"), "vault created")
+    vid = vault["id"]
+
+    status, body, _ = request("GET", f"/vaults/{vid}/key-envelope", token=access)
+    expect(status == 200 and body["key_envelope"]["kdf_salt"] == envelope["kdf_salt"], "key envelope retrieved")
+
+    status, body, _ = request("PATCH", f"/vaults/{vid}", {"name": "Renamed", "retention_days": 7, "max_versions": 5}, token=access)
+    expect(status == 200 and body["retention_days"] == 7 and body["max_versions"] == 5, "vault patched")
+
+    status, tok, _ = request("POST", f"/vaults/{vid}/sync-token", {}, token=access)
+    expect(status == 200 and tok["sync_token"] and "/ws" in tok["ws_url"], "sync token issued")
+
+    # Blob upload / download / missing.
+    blob = os.urandom(200)
+    blob_hash = sha256_hex(blob)
+    status, body, _ = request("POST", f"/vaults/{vid}/blobs/missing", {"hashes": [blob_hash]}, token=access)
+    expect(status == 200 and body["missing"] == [blob_hash], "missing blob reported")
+    status, body, _ = request("PUT", f"/vaults/{vid}/blobs/{blob_hash}", token=access, raw=blob)
+    expect(status == 201 and body["hash"] == blob_hash and body["size_bytes"] == len(blob), "blob uploaded 201")
+    status, body, _ = request("PUT", f"/vaults/{vid}/blobs/{blob_hash}", token=access, raw=blob)
+    expect(status == 200, "duplicate blob upload idempotent 200")
+    status, body, _ = request("POST", f"/vaults/{vid}/blobs/missing", {"hashes": [blob_hash]}, token=access)
+    expect(status == 200 and body["missing"] == [], "blob no longer missing")
+    status, downloaded, headers = request("GET", f"/vaults/{vid}/blobs/{blob_hash}", token=access)
+    expect(status == 200 and downloaded == blob and "immutable" in headers.get("Cache-Control", ""), "blob downloaded with cache header")
+
+    file_id = "fil_" + ulid()
+    enc_path = b64u(b"encrypted-path")
+    path_hash = sha256_hex(b"docs/readme.md")
+    enc_meta = b64u(b"encrypted-meta")
+    mutation = {
+        "op": "upsert",
+        "file_id": file_id,
+        "base_revision": 0,
+        "encrypted_path": enc_path,
+        "path_hash": path_hash,
+        "encrypted_meta": enc_meta,
+        "ciphertext_bytes": len(blob),
+        "chunks": [blob_hash],
+    }
+
+    # Commit referencing a missing blob -> 409 missing_blobs.
+    missing_hash = sha256_hex(b"not-uploaded")
+    status, body, _ = request("POST", f"/vaults/{vid}/commits", {
+        "device_id": device_id,
+        "mutations": [{**mutation, "file_id": "fil_" + ulid(), "chunks": [missing_hash]}],
+    }, token=access)
+    expect(status == 409 and body["error"]["code"] == "missing_blobs" and body["error"]["details"]["missing"] == [missing_hash], "commit rejects missing blobs")
+
+    status, commit, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": device_id, "mutations": [mutation]}, token=access)
+    expect(status == 200 and commit["results"][0]["revision"] == 1 and commit["cursor"] >= 1, "commit creates revision 1")
+    version1 = commit["results"][0]["version_id"]
+
+    status, body, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": device_id, "mutations": [mutation]}, token=access)
+    expect(status == 409 and body["error"]["code"] == "stale_revision" and body["error"]["details"]["current_revision"] == 1, "stale revision detected")
+
+    # Changes log.
+    status, changes, _ = request("GET", f"/vaults/{vid}/changes?after_cursor=0&limit=100", token=access)
+    expect(status == 200 and len(changes["changes"]) == 1 and changes["changes"][0]["path_hash"] == path_hash, "changes returns upsert")
+    cursor = changes["latest_cursor"]
+
+    # Versions + delete + deleted + restore.
+    status, versions, _ = request("GET", f"/vaults/{vid}/files/{file_id}/versions", token=access)
+    expect(status == 200 and versions["versions"][0]["is_current"] and versions["current_version_id"] == version1, "versions listed")
+
+    status, body, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": device_id, "mutations": [
+        {"op": "delete", "file_id": file_id, "base_revision": 1}
+    ]}, token=access)
+    expect(status == 200 and body["results"][0]["status"] == "deleted" and body["results"][0]["revision"] == 2, "delete creates tombstone revision 2")
+
+    status, deleted, _ = request("GET", f"/vaults/{vid}/deleted", token=access)
+    expect(status == 200 and len(deleted["items"]) == 1 and deleted["items"][0]["last_content_version_id"] == version1, "deleted list returns last content version")
+
+    status, restored, _ = request("POST", f"/vaults/{vid}/files/{file_id}/restore", {
+        "target_version_id": version1, "expected_revision": 2, "device_id": device_id
+    }, token=access)
+    expect(status == 200 and restored["new_revision"] == 3, "restore creates revision 3")
+
+    # Path conflict: delete file, create another active file at same path_hash, then restore -> 409 path_conflict.
+    status, body, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": device_id, "mutations": [
+        {"op": "delete", "file_id": file_id, "base_revision": 3}
+    ]}, token=access)
+    expect(status == 200, "delete again for path conflict test")
+    other_file = "fil_" + ulid()
+    status, body, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": device_id, "mutations": [
+        {**mutation, "file_id": other_file, "base_revision": 0}
+    ]}, token=access)
+    expect(status == 200, "created other active file at same path")
+    status, body, _ = request("POST", f"/vaults/{vid}/files/{file_id}/restore", {
+        "target_version_id": version1, "expected_revision": 4, "device_id": device_id
+    }, token=access)
+    expect(status == 409 and body["error"]["code"] == "path_conflict", "restore returns path_conflict")
+    override_path = b64u(b"encrypted-path-renamed")
+    override_hash = sha256_hex(b"docs/readme-2.md")
+    status, body, _ = request("POST", f"/vaults/{vid}/files/{file_id}/restore", {
+        "target_version_id": version1, "expected_revision": 4,
+        "override_encrypted_path": override_path, "override_path_hash": override_hash,
+        "device_id": device_id
+    }, token=access)
+    expect(status == 200 and body["new_revision"] == 5, "restore with override succeeds")
+
+    # Purge dry run / real.
+    status, body, _ = request("POST", f"/vaults/{vid}/history/purge", {"mode": "all_history", "dry_run": True}, token=access)
+    expect(status == 200 and body["dry_run"] is True and body["deleted_versions"] >= 1, "purge dry_run estimates")
+    status, body, _ = request("POST", f"/vaults/{vid}/history/purge", {"mode": "all_history", "dry_run": False}, token=access)
+    expect(status == 202 and body["status"] == "gc_scheduled", "purge real returns 202 gc_scheduled")
+    status, body, _ = request("GET", f"/vaults/{vid}/history/purge-status", token=access)
+    expect(status == 200 and body["status"] in ("idle", "running"), "purge status readable")
+
+    # WebSocket realtime protocol test.
+    asyncio.run(ws_test(vid, access, refresh, device_id, mutation, path_hash, other_file))
+
+    # Delete vault.
+    status, body, _ = request("DELETE", f"/vaults/{vid}", token=access)
+    expect(status == 202, "vault delete accepted 202")
+
+    # Logout.
+    status, body, _ = request("POST", "/auth/logout", {}, token=access)
+    expect(status == 204, "logout 204")
+    print("ALL SERVER INTEGRATION TESTS PASSED")
+
+
+async def ws_test(vid, access, refresh, device_id, mutation, path_hash, other_file):
+    import websockets
+
+    status, tok, _ = request("POST", f"/vaults/{vid}/sync-token", {}, token=access)
+    expect(status == 200, "ws sync token")
+    ws_url = tok["ws_url"].replace("ws://", "ws://", 1)
+    if ws_url.startswith("wss://"):
+        ws_url = "ws://" + ws_url[len("wss://"):]
+    # Force to local test host in case host header differs.
+    ws_url = f"ws://127.0.0.1:8787/api/v1/vaults/{vid}/ws"
+    try:
+        async with websockets.connect(
+            ws_url,
+            subprotocols=["sync.v1", f"sync.auth.{tok['sync_token']}"],
+            additional_headers={"Origin": "http://127.0.0.1:8787"},
+        ) as ws:
+            expect(ws.subprotocol == "sync.v1", f"ws selected subprotocol {ws.subprotocol}")
+            await ws.send(json.dumps({"type": "hello", "requestId": "r1", "clientVersion": "1.0.0", "lastKnownCursor": 0}, separators=(",", ":")))
+            ack = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            expect(ack["type"] == "hello_ack" and "cursor" in ack and ack["reauthenticateAfterMs"] == 840000, "ws hello_ack")
+
+            await ws.send('{"type":"heartbeat","requestId":"heartbeat"}')
+            hb = await asyncio.wait_for(ws.recv(), 5)
+            expect(hb == '{"type":"heartbeat_ack","requestId":"heartbeat"}', f"ws heartbeat byte exact ack: {hb!r}")
+
+            # Another commit pushes cursor_advanced.
+            new_file = "fil_" + ulid()
+            ws_mutation = {
+                **mutation,
+                "file_id": new_file,
+                "base_revision": 0,
+                "path_hash": sha256_hex(b"docs/ws-pushed.md"),
+                "encrypted_path": b64u(b"encrypted-ws-path"),
+            }
+            status, body, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": "dev_" + ulid(), "mutations": [
+                ws_mutation
+            ]}, token=access)
+            expect(status == 200, "ws commit from another device")
+            pushed = None
+            for _ in range(5):
+                msg = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                if msg.get("type") == "cursor_advanced":
+                    pushed = msg
+                    break
+            expect(pushed is not None and pushed["cursor"] >= 1, "ws cursor_advanced pushed")
+
+            status, newtok, _ = request("POST", f"/vaults/{vid}/sync-token", {}, token=access)
+            await ws.send(json.dumps({"type": "reauthenticate", "requestId": "r2", "token": newtok["sync_token"]}, separators=(",", ":")))
+            reauth = None
+            for _ in range(5):
+                msg = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                if msg.get("type") == "reauthenticated":
+                    reauth = msg
+                    break
+            expect(reauth is not None and reauth["reauthenticateAfterMs"] == 840000, "ws reauthenticated")
+    except Exception as e:
+        print("WS TEST FAILED:", type(e).__name__, e)
+        raise
+
+
+def web_cookie_test():
+    import http.client
+
+    def call(method, path, body=None, extra_headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", 8787, timeout=15)
+        headers = dict(extra_headers or {})
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        conn.request(method, "/api/v1" + path, body=data, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        parsed = json.loads(raw) if raw and resp.getheader("Content-Type", "").startswith("application/json") else raw
+        set_cookies = resp.headers.get_all("Set-Cookie") or []
+        status = resp.status
+        conn.close()
+        return status, parsed, set_cookies
+
+    email = f"web-{int(time.time())}-{random.randint(1000,9999)}@example.com"
+    payload = {
+        "email": email,
+        "password": "LoginPassword123!",
+        "turnstile_token": "dev-bypass",
+        "device_id": "dev_" + ulid(),
+        "device_name": "Chrome on Windows",
+        "platform": "web",
+    }
+    status, body, cookies = call("POST", "/auth/register", payload)
+    expect(status == 201 and body["access_token"] is None and body["refresh_token"] is None, "web register returns null tokens in body")
+    expect(any("access_token=" in c and "HttpOnly" in c and "Secure" in c for c in cookies), "web register sets access_token HttpOnly Secure cookie")
+    refresh_cookie = next((c for c in cookies if c.startswith("refresh_token=")), None)
+    expect(refresh_cookie is not None and "Path=/api/v1/auth" in refresh_cookie, "web register sets refresh_token cookie with scoped path")
+    refresh_value = refresh_cookie.split(";")[0].split("=", 1)[1]
+
+    status, body, _ = call("POST", "/auth/refresh", {}, {"Cookie": f"refresh_token={refresh_value}"})
+    expect(status == 403, "web refresh without Origin is rejected by CSRF check")
+
+    status, body, new_cookies = call("POST", "/auth/refresh", {}, {
+        "Cookie": f"refresh_token={refresh_value}",
+        "Origin": "http://127.0.0.1:8787",
+    })
+    expect(status == 200 and body["access_token"] is None and body["refresh_token"] is None, "web refresh rotates via cookie")
+    new_refresh_cookie = next((c for c in new_cookies if c.startswith("refresh_token=")), None)
+    expect(new_refresh_cookie is not None, "web refresh sets new refresh cookie")
+    new_refresh_value = new_refresh_cookie.split(";")[0].split("=", 1)[1]
+
+    status, body, _ = call("POST", "/auth/refresh", {}, {
+        "Cookie": f"refresh_token={refresh_value}",
+        "Origin": "http://127.0.0.1:8787",
+    })
+    expect(status == 401 and body["error"]["code"] == "session_revoked", "web replayed refresh cookie revokes session")
+
+    status, _, _ = call("POST", "/auth/logout", {}, {
+        "Cookie": f"refresh_token={new_refresh_value}",
+        "Origin": "http://127.0.0.1:8787",
+    })
+    expect(status == 204, "web logout clears cookies with Origin")
+
+
+if __name__ == "__main__":
+    main()
+    web_cookie_test()
