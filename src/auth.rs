@@ -170,10 +170,8 @@ fn sign_hs256(secret: &str, data: &str) -> String {
 
 pub fn sign_jwt(secret: &str, claims: &Claims) -> ApiResult<String> {
     let header = serde_json::json!({"alg": "HS256", "typ": "JWT"});
-    let header_b64 =
-        b64u_encode(&serde_json::to_vec(&header).map_err(|e| ApiError::internal(e.to_string()))?);
-    let payload_b64 =
-        b64u_encode(&serde_json::to_vec(claims).map_err(|e| ApiError::internal(e.to_string()))?);
+    let header_b64 = b64u_encode(&serde_json::to_vec(&header)?);
+    let payload_b64 = b64u_encode(&serde_json::to_vec(claims)?);
     let signing_input = format!("{}.{}", header_b64, payload_b64);
     let sig = sign_hs256(secret, &signing_input);
     Ok(format!("{}.{}", signing_input, sig))
@@ -276,11 +274,9 @@ pub async fn authenticate(req: &Request, env: &Env) -> ApiResult<AuthContext> {
              u.quota_bytes AS quota_bytes \
              FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?1",
         )
-        .bind(&[JsValue::from_str(&claims.sid)])
-        .map_err(|e| ApiError::internal(e.to_string()))?
+        .bind(&[JsValue::from_str(&claims.sid)])?
         .first::<SessionAuthRow>(None)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        .await?;
 
     let Some(row) = row else {
         return Err(ApiError::session_revoked("session not found"));
@@ -347,8 +343,7 @@ pub async fn verify_turnstile(env: &Env, req: &Request, token: &str) -> ApiResul
     let request = Request::new_with_init(
         "https://challenges.cloudflare.com/turnstile/v0/siteverify",
         &init,
-    )
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    )?;
     let mut resp = Fetch::Request(request)
         .send()
         .await

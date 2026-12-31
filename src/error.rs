@@ -124,6 +124,18 @@ impl ApiError {
     }
 }
 
+impl From<Error> for ApiError {
+    fn from(value: Error) -> Self {
+        ApiError::internal(value.to_string())
+    }
+}
+
+impl From<serde_json::Error> for ApiError {
+    fn from(value: serde_json::Error) -> Self {
+        ApiError::internal(value.to_string())
+    }
+}
+
 impl From<ApiError> for Error {
     fn from(value: ApiError) -> Self {
         Error::RustError(format!("api_error:{}:{}", value.status, value.message))
