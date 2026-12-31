@@ -4,8 +4,8 @@ use crate::models::*;
 use crate::util::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use worker::*;
 use worker::wasm_bindgen::JsValue;
+use worker::*;
 
 const DEFAULT_QUOTA_BYTES: i64 = 10 * 1024 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 2_097_193;
@@ -222,7 +222,11 @@ async fn register(mut req: Request, env: &Env) -> ApiResult<Response> {
     ];
     if let Err(e) = db.batch(stmts).await {
         if e.to_string().contains("UNIQUE constraint failed") {
-            return Err(ApiError::new(409, "email_conflict", "email already registered"));
+            return Err(ApiError::new(
+                409,
+                "email_conflict",
+                "email already registered",
+            ));
         }
         return Err(db_err(e));
     }
@@ -270,7 +274,7 @@ struct UserRow {
 }
 
 async fn login(mut req: Request, env: &Env) -> ApiResult<Response> {
-    let mut body: AuthRequest = parse_body(&mut req).await?;
+    let body: AuthRequest = parse_body(&mut req).await?;
     let email = body.email.trim().to_lowercase();
     if !validate_id(&body.device_id, "dev") {
         return Err(ApiError::bad_request("device_id must be a dev_<ULID>"));
@@ -300,10 +304,7 @@ async fn login(mut req: Request, env: &Env) -> ApiResult<Response> {
     .await?;
     check_rate_limit(
         &db,
-        &format!(
-            "login:{}",
-            sha256_hex(format!("{ip}|{email}").as_bytes())
-        ),
+        &format!("login:{}", sha256_hex(format!("{ip}|{email}").as_bytes())),
         20,
         600_000,
     )
@@ -392,7 +393,8 @@ struct SessionRow {
 async fn refresh(mut req: Request, env: &Env) -> ApiResult<Response> {
     let body: RefreshRequest = parse_optional_body(&mut req).await?;
     let cookie_refresh = get_cookie(&req, "refresh_token");
-    let via_cookie = body.refresh_token.as_deref().unwrap_or("").is_empty() && cookie_refresh.is_some();
+    let via_cookie =
+        body.refresh_token.as_deref().unwrap_or("").is_empty() && cookie_refresh.is_some();
     if via_cookie && req.method() != Method::Get {
         // Origin check for cookie-authenticated web refresh.
         let origin = req
@@ -672,7 +674,6 @@ struct OwnedSessionRow {
 #[derive(Debug, Clone, Deserialize)]
 struct VaultRow {
     id: String,
-    user_id: String,
     name: String,
     kdf_algorithm: String,
     kdf_salt: String,
@@ -689,7 +690,6 @@ struct VaultRow {
     retention_days: i64,
     max_versions: i64,
     last_synced_at: Option<i64>,
-    deleted_at: Option<i64>,
     created_at: i64,
 }
 
@@ -745,7 +745,6 @@ async fn authenticate_vault(
         session_id: String,
         user_id: String,
         device_id: String,
-        platform: String,
         revoked_at: Option<i64>,
         session_expires_at: i64,
         quota_bytes: i64,
@@ -774,7 +773,7 @@ async fn authenticate_vault(
     let row = db
         .prepare(
             "SELECT s.id AS session_id, s.user_id AS user_id, s.device_id AS device_id, \
-             s.platform AS platform, s.revoked_at AS revoked_at, \
+             s.revoked_at AS revoked_at, \
              s.expires_at AS session_expires_at, u.quota_bytes AS quota_bytes, \
              v.id AS v_id, v.user_id AS v_user_id, v.name AS v_name, \
              v.kdf_algorithm AS v_kdf_algorithm, v.kdf_salt AS v_kdf_salt, \
@@ -811,13 +810,10 @@ async fn authenticate_vault(
         user_id: row.user_id.clone(),
         session_id: row.session_id,
         device_id: row.device_id,
-        platform: row.platform,
         quota_bytes: row.quota_bytes,
-        via_cookie,
     };
     let vault = VaultRow {
         id: row.v_id.unwrap_or_default(),
-        user_id: row.v_user_id.unwrap_or_default(),
         name: row.v_name.unwrap_or_default(),
         kdf_algorithm: row.v_kdf_algorithm.unwrap_or_default(),
         kdf_salt: row.v_kdf_salt.unwrap_or_default(),
@@ -834,7 +830,6 @@ async fn authenticate_vault(
         retention_days: row.v_retention_days.unwrap_or(0),
         max_versions: row.v_max_versions.unwrap_or(0),
         last_synced_at: row.v_last_synced_at,
-        deleted_at: row.v_deleted_at,
         created_at: row.v_created_at.unwrap_or(0),
     };
     Ok((auth, vault))
@@ -941,7 +936,9 @@ fn validate_key_envelope(envelope: &KeyEnvelope) -> ApiResult<()> {
         return Err(ApiError::bad_request("wrap_nonce must decode to 24 bytes"));
     }
     if !(1..=1000).contains(&envelope.key_version) {
-        return Err(ApiError::bad_request("key_version must be between 1 and 1000"));
+        return Err(ApiError::bad_request(
+            "key_version must be between 1 and 1000",
+        ));
     }
     Ok(())
 }
@@ -955,6 +952,7 @@ async fn ensure_unique_vault_name(
 ) -> ApiResult<()> {
     #[derive(Deserialize)]
     struct ExistsRow {
+        #[allow(dead_code)]
         x: i64,
     }
     let (sql, bind) = match exclude_vault_id {
@@ -1052,7 +1050,6 @@ async fn create_vault(mut req: Request, env: &Env) -> ApiResult<Response> {
 
     let row = VaultRow {
         id: vault_id,
-        user_id: auth.user_id,
         name,
         kdf_algorithm: envelope.kdf_algorithm,
         kdf_salt: envelope.kdf_salt,
@@ -1069,7 +1066,6 @@ async fn create_vault(mut req: Request, env: &Env) -> ApiResult<Response> {
         retention_days,
         max_versions,
         last_synced_at: None,
-        deleted_at: None,
         created_at: now,
     };
     Ok(json_response(&row.to_json(), 201))
@@ -1118,17 +1114,17 @@ async fn patch_vault(mut req: Request, env: &Env, vault_id: &str) -> ApiResult<R
     let db = env.d1("DB").map_err(db_err)?;
     ensure_unique_vault_name(&db, &auth.user_id, &name, Some(vault_id)).await?;
     db.prepare("UPDATE vaults SET name = ?1, retention_days = ?2, max_versions = ?3 WHERE id = ?4")
-    .bind(&[js(&name), ji(retention), ji(max_versions), js(vault_id)])
-    .map_err(db_err)?
-    .run()
-    .await
-    .map_err(|e| {
-        if e.to_string().contains("UNIQUE constraint failed") {
-            ApiError::new(409, "name_conflict", "vault name already exists")
-        } else {
-            db_err(e)
-        }
-    })?;
+        .bind(&[js(&name), ji(retention), ji(max_versions), js(vault_id)])
+        .map_err(db_err)?
+        .run()
+        .await
+        .map_err(|e| {
+            if e.to_string().contains("UNIQUE constraint failed") {
+                ApiError::new(409, "name_conflict", "vault name already exists")
+            } else {
+                db_err(e)
+            }
+        })?;
     let mut updated = current;
     updated.name = name;
     updated.retention_days = retention;
@@ -1165,7 +1161,7 @@ async fn do_internal_json(
     let mut init = RequestInit::new();
     init.with_method(method);
     if let Some(p) = payload {
-        let mut headers = Headers::new();
+        let headers = Headers::new();
         headers.set("Content-Type", "application/json").ok();
         init.with_headers(headers);
         init.with_body(Some(JsValue::from_str(&p.to_string())));
@@ -1179,7 +1175,7 @@ async fn do_internal_json(
 }
 
 async fn delete_vault(req: Request, env: &Env, vault_id: &str) -> ApiResult<Response> {
-    let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
+    let (_auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
     let db = env.d1("DB").map_err(db_err)?;
     db.prepare("UPDATE vaults SET deleted_at = ?1 WHERE id = ?2")
         .bind(&[ji(now()), js(vault_id)])
@@ -1231,7 +1227,7 @@ async fn issue_sync_token(req: Request, env: &Env, vault_id: &str) -> ApiResult<
 // ---------------------------------------------------------------------------
 
 async fn blobs_missing(mut req: Request, env: &Env, vault_id: &str) -> ApiResult<Response> {
-    let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
+    let (_auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
     let body: MissingBlobsRequest = parse_body(&mut req).await?;
     if body.hashes.is_empty() || body.hashes.len() > 200 {
         return Err(ApiError::bad_request(
@@ -1305,22 +1301,22 @@ async fn upload_blob(
     {
         let size = existing.size() as i64;
         if size == size_bytes {
-        let resp = do_internal_json(
-            env,
-            vault_id,
-            Method::Post,
-            &format!("/blobs/{}/register", hash),
-            Some(&json!({ "size_bytes": size })),
-        )
-        .await?;
-        let mut resp = resp;
-        if resp.status_code() >= 400 {
-            return Ok(resp);
-        }
-        return Ok(json_response(
-            &json!({ "hash": hash, "size_bytes": size }),
-            200,
-        ));
+            let resp = do_internal_json(
+                env,
+                vault_id,
+                Method::Post,
+                &format!("/blobs/{}/register", hash),
+                Some(&json!({ "size_bytes": size })),
+            )
+            .await?;
+            let resp = resp;
+            if resp.status_code() >= 400 {
+                return Ok(resp);
+            }
+            return Ok(json_response(
+                &json!({ "hash": hash, "size_bytes": size }),
+                200,
+            ));
         }
         // Existing object has the wrong size for this hash: fall through
         // and overwrite it with the verified bytes.
@@ -1385,8 +1381,10 @@ async fn upload_blob(
         ));
     }
 
-    let mut http_meta = HttpMetadata::default();
-    http_meta.content_type = Some("application/octet-stream".to_string());
+    let http_meta = HttpMetadata {
+        content_type: Some("application/octet-stream".to_string()),
+        ..Default::default()
+    };
     if let Err(e) = bucket
         .put(&key, bytes)
         .http_metadata(http_meta)
@@ -1415,10 +1413,7 @@ async fn upload_blob(
         // failures cannot accumulate uncounted R2 objects for free.
         return Ok(reg_resp);
     }
-    let reg_body = reg_resp
-        .json::<Value>()
-        .await
-        .unwrap_or_else(|_| json!({}));
+    let reg_body = reg_resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
     let existed = reg_body
         .get("exists")
         .and_then(|v| v.as_bool())
@@ -1435,7 +1430,7 @@ struct UsedRow {
 }
 
 async fn download_blob(req: Request, env: &Env, vault_id: &str, hash: &str) -> ApiResult<Response> {
-    let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
+    let (_auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
     if !is_sha256_hex(hash) {
         return Err(ApiError::bad_request("invalid ciphertextSha256"));
     }
@@ -1491,7 +1486,7 @@ pub async fn handle_fetch(req: Request, env: Env, _ctx: Context) -> Result<Respo
     }
 }
 
-async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
+async fn dispatch(req: Request, env: &Env) -> ApiResult<Response> {
     let method = req.method().clone();
     let path = req.path();
     let segments: Vec<&str> = path
@@ -1562,5 +1557,49 @@ fn validate_vault_id(vault_id: &str) -> ApiResult<()> {
         Ok(())
     } else {
         Err(ApiError::not_found("vault not found"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::KdfParams;
+
+    fn envelope() -> KeyEnvelope {
+        KeyEnvelope {
+            kdf_algorithm: "argon2id".into(),
+            kdf_salt: crate::util::b64u_encode(&[7u8; 32]),
+            kdf_params: KdfParams {
+                m_kib: 65536,
+                t: 3,
+                p: 1,
+            },
+            wrapped_vault_key: crate::util::b64u_encode(&[9u8; 48]),
+            wrap_nonce: crate::util::b64u_encode(&[3u8; 24]),
+            key_version: 1,
+        }
+    }
+
+    #[test]
+    fn key_envelope_bounds() {
+        assert!(validate_key_envelope(&envelope()).is_ok());
+        let mut bad = envelope();
+        bad.kdf_params.m_kib = 10_000_000;
+        assert!(validate_key_envelope(&bad).is_err());
+        let mut bad = envelope();
+        bad.kdf_params.t = 0;
+        assert!(validate_key_envelope(&bad).is_err());
+        let mut bad = envelope();
+        bad.wrapped_vault_key = crate::util::b64u_encode(&[9u8; 32]);
+        assert!(
+            validate_key_envelope(&bad).is_err(),
+            "wrapped key must be 48 bytes"
+        );
+        let mut bad = envelope();
+        bad.key_version = 0;
+        assert!(validate_key_envelope(&bad).is_err());
+        let mut bad = envelope();
+        bad.kdf_algorithm = "pbkdf2".into();
+        assert!(validate_key_envelope(&bad).is_err());
     }
 }

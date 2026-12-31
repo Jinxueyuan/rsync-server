@@ -1,16 +1,24 @@
 use crate::error::ApiError;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use worker::*;
-
-type HmacSha256 = Hmac<Sha256>;
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 pub fn now_ms() -> i64 {
-    js_sys::Date::now() as i64
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now() as i64
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Host fallback so unit tests can run outside the Workers runtime.
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
 }
 
 /// Generates a 26-character Crockford Base32 ULID (48-bit ms timestamp + 80-bit randomness).
@@ -81,21 +89,11 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex_lower(&hasher.finalize())
 }
 
-pub fn sha256_bytes(data: &[u8]) -> Vec<u8> {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finalize().to_vec()
-}
-
-pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut mac = HmacSha256::new_from_slice(key).expect("hmac key");
-    mac.update(data);
-    mac.finalize().into_bytes().to_vec()
-}
-
 /// Validates lower-case 64-char hex SHA-256 string.
 pub fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| (b'0'..=b'9').contains(&b) || (b'a'..=b'f').contains(&b))
+    s.len() == 64
+        && s.bytes()
+            .all(|b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub fn validate_id(s: &str, prefix: &str) -> bool {
@@ -148,4 +146,83 @@ pub fn get_cookie(req: &Request, name: &str) -> Option<String> {
         .into_iter()
         .find(|(k, _)| k == name)
         .map(|(_, v)| v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b64u_roundtrip_and_strictness() {
+        for data in [&b""[..], b"a", b"hello world", &[0xff, 0x00, 0xfe][..]] {
+            let enc = b64u_encode(data);
+            assert!(!enc.contains(['=', '+', '/']));
+            assert_eq!(b64u_decode(&enc).unwrap(), data);
+        }
+        assert!(b64u_decode("aGVsbG8=").is_err(), "padding rejected");
+        assert!(b64u_decode("a+b/").is_err(), "standard alphabet rejected");
+        assert!(b64u_decode("!!!").is_err());
+        assert!(is_valid_b64u("aGVsbG8"));
+        assert!(!is_valid_b64u(""));
+    }
+
+    #[test]
+    fn sha256_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn sha256_hex_validation() {
+        assert!(is_sha256_hex(&sha256_hex(b"x")));
+        assert!(!is_sha256_hex(&sha256_hex(b"x").to_uppercase()));
+        assert!(!is_sha256_hex("abc"));
+        assert!(!is_sha256_hex(&"g".repeat(64)));
+    }
+
+    #[test]
+    fn id_validation() {
+        let id = new_id("vlt");
+        assert!(id.starts_with("vlt_"));
+        assert!(validate_id(&id, "vlt"));
+        assert!(!validate_id(&id, "usr"));
+        assert!(!validate_id("vlt_short", "vlt"));
+        assert!(
+            !validate_id(&format!("vlt_{}", "I".repeat(26)), "vlt"),
+            "I not in Crockford"
+        );
+        assert_ne!(new_id("vlt"), new_id("vlt"));
+    }
+
+    #[test]
+    fn email_and_platform_validation() {
+        assert!(validate_email("a@b.co"));
+        assert!(!validate_email("a@b"));
+        assert!(!validate_email("a@@b.co"));
+        assert!(!validate_email("a b@c.co"));
+        assert!(!validate_email("@b.co"));
+        assert!(validate_platform("web"));
+        assert!(!validate_platform("ios"));
+    }
+
+    #[test]
+    fn cookie_parsing() {
+        let cookies =
+            parse_cookies("access_token=abc; refresh_token=def=ghi; empty=; =novalue; lone");
+        assert_eq!(
+            cookies,
+            vec![
+                ("access_token".to_string(), "abc".to_string()),
+                ("refresh_token".to_string(), "def=ghi".to_string()),
+                ("empty".to_string(), "".to_string()),
+            ]
+        );
+        assert!(parse_cookies("").is_empty());
+    }
 }

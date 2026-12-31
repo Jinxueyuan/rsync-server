@@ -106,7 +106,7 @@ impl ApiError {
                 "{\"error\":{\"code\":\"internal_error\",\"message\":\"serialization failed\"}}",
                 500,
             )
-                .unwrap_or_else(|_| Response::empty().unwrap())
+            .unwrap_or_else(|_| Response::empty().unwrap())
         });
         resp = resp.with_status(self.status);
         let headers = resp.headers_mut();
@@ -147,4 +147,39 @@ pub fn empty_response(status: u16) -> Response {
     resp = resp.with_status(status);
     let _ = resp.headers_mut().delete("Content-Type");
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_constructors_carry_status_and_code() {
+        assert_eq!(
+            (
+                ApiError::bad_request("x").status,
+                ApiError::bad_request("x").code
+            ),
+            (400, "bad_request")
+        );
+        assert_eq!(ApiError::session_revoked("x").code, "session_revoked");
+        assert_eq!(ApiError::conflict("x").status, 409);
+        assert_eq!(ApiError::not_found("x").status, 404);
+        let quota = ApiError::quota_exceeded(100, 90);
+        assert_eq!(quota.status, 413);
+        assert_eq!(quota.details.unwrap()["quota_bytes"], 100);
+        let limited = ApiError::rate_limited(42);
+        assert_eq!(limited.status, 429);
+        assert_eq!(limited.details.unwrap()["retry_after"], 42);
+        let stale = ApiError::stale_revision(5, 9, 3);
+        assert_eq!(stale.details.unwrap()["current_revision"], 5);
+        let missing = ApiError::missing_blobs(vec!["a".into(), "b".into()]);
+        assert_eq!(
+            missing.details.unwrap()["missing"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
 }

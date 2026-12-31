@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 // ---------------------------------------------------------------------------
 // Auth
@@ -84,6 +83,8 @@ pub struct BlobRegisterRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct LeaseRequest {
+    /// Protocol field; the authoritative hash is in the URL path.
+    #[allow(dead_code)]
     pub hash: String,
     #[serde(default)]
     pub ttl_seconds: Option<i64>,
@@ -240,7 +241,3 @@ pub struct PurgeStatusResponse {
 // ---------------------------------------------------------------------------
 // Generic value helpers
 // ---------------------------------------------------------------------------
-
-pub fn json_ok(value: Value) -> std::result::Result<Value, crate::error::ApiError> {
-    Ok(value)
-}

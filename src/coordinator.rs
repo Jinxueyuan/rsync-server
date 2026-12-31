@@ -7,9 +7,9 @@ use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use worker::{SqlStorage, SqlStorageValue};
 use worker::wasm_bindgen::JsValue;
 use worker::*;
+use worker::{SqlStorage, SqlStorageValue};
 
 const HEARTBEAT_REQUEST: &str = "{\"type\":\"heartbeat\",\"requestId\":\"heartbeat\"}";
 const HEARTBEAT_RESPONSE: &str = "{\"type\":\"heartbeat_ack\",\"requestId\":\"heartbeat\"}";
@@ -36,10 +36,6 @@ fn sv_i(v: i64) -> SqlStorageValue {
 
 fn sv_s(s: &str) -> SqlStorageValue {
     SqlStorageValue::String(s.to_string())
-}
-
-fn sv_n() -> SqlStorageValue {
-    SqlStorageValue::Null
 }
 
 fn sql_exec(sql: &SqlStorage, query: &str, binds: Vec<SqlStorageValue>) -> Result<SqlCursor> {
@@ -106,7 +102,10 @@ fn parse_chunks(chunks_json: &str) -> Vec<String> {
 
 fn validate_b64u_field(value: &str, field: &str) -> ApiResult<()> {
     if !is_valid_b64u(value) {
-        return Err(ApiError::bad_request(format!("{} must be base64url encoded", field)));
+        return Err(ApiError::bad_request(format!(
+            "{} must be base64url encoded",
+            field
+        )));
     }
     Ok(())
 }
@@ -124,14 +123,11 @@ struct FileRow {
     current_version_id: String,
     revision: i64,
     ciphertext_bytes: i64,
-    deleted_at: Option<i64>,
-    updated_at: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct VersionRow {
     version_id: String,
-    file_id: String,
     revision: i64,
     encrypted_path: String,
     path_hash: String,
@@ -148,21 +144,9 @@ struct BlobRow {
     hash: String,
     size_bytes: i64,
     ref_count: i64,
-    orphaned_at: Option<i64>,
     deleting_at: Option<i64>,
     #[allow(dead_code)]
     created_at: i64,
-}
-
-#[derive(Debug, Deserialize)]
-struct BlobSizeRow {
-    hash: String,
-    size_bytes: i64,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChunksRow {
-    chunks_json: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,27 +155,11 @@ struct FileIdRow {
 }
 
 #[derive(Debug, Deserialize)]
-struct ExistsRow {
-    x: i64,
-}
-
-#[derive(Debug, Deserialize)]
 struct RevokedRow {
     revoked_at: Option<i64>,
 }
 
-#[derive(Debug, Clone)]
-struct VaultStats {
-    used_bytes: i64,
-    current_bytes: i64,
-    history_bytes: i64,
-    reclaiming_bytes: i64,
-    file_count: i64,
-    version_count: i64,
-    last_synced_at: Option<i64>,
-}
-
-fn recompute_stats(sql: &SqlStorage, now: i64, mark_dirty: bool) -> Result<VaultStats> {
+fn recompute_stats(sql: &SqlStorage, now: i64, mark_dirty: bool) -> Result<()> {
     sql_exec(
         sql,
         "INSERT OR IGNORE INTO vault_meta (id, used_bytes, current_bytes, history_bytes, \
@@ -242,15 +210,7 @@ fn recompute_stats(sql: &SqlStorage, now: i64, mark_dirty: bool) -> Result<Vault
             sv_i(now),
         ],
     )?;
-    Ok(VaultStats {
-        used_bytes,
-        current_bytes,
-        history_bytes,
-        reclaiming_bytes,
-        file_count,
-        version_count,
-        last_synced_at: Some(now),
-    })
+    Ok(())
 }
 
 /// Mark stats stale without recomputing them. The full recompute runs once
@@ -299,7 +259,9 @@ async fn ensure_alarm_at(state: &State, target_ms: i64) {
         _ => {
             // workers-rs interprets i64/Duration as an offset from now; convert absolute ms to offset.
             let delay = (target_ms - now_ms()).max(0) as u64;
-            let _ = storage.set_alarm(std::time::Duration::from_millis(delay)).await;
+            let _ = storage
+                .set_alarm(std::time::Duration::from_millis(delay))
+                .await;
         }
     }
 }
@@ -488,7 +450,11 @@ impl SyncCoordinator {
             .filter(|s| !s.is_empty())
             .collect();
         // /api/v1/vaults/{vaultId}/...
-        if segments.len() >= 5 && segments[0] == "api" && segments[1] == "v1" && segments[2] == "vaults" {
+        if segments.len() >= 5
+            && segments[0] == "api"
+            && segments[1] == "v1"
+            && segments[2] == "vaults"
+        {
             let vault_id = segments[3].to_string();
             let tail: Vec<String> = segments[4..].iter().map(|s| s.to_string()).collect();
             Some((vault_id, tail))
@@ -549,8 +515,8 @@ impl SyncCoordinator {
         let _ = pair
             .server
             .serialize_attachment(HelloState { hello: false });
-        let mut resp = Response::from_websocket(pair.client)
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let mut resp =
+            Response::from_websocket(pair.client).map_err(|e| ApiError::internal(e.to_string()))?;
         let _ = resp.headers_mut().set("Sec-WebSocket-Protocol", "sync.v1");
         Ok(resp)
     }
@@ -601,7 +567,8 @@ impl SyncCoordinator {
         let cursor = cursor_cell.get();
         let due = schedule_stats_flush(&sql, now);
         ensure_alarm_at(&self.state, due).await;
-        self.broadcast_cursor(cursor, Some(&device_for_broadcast)).await;
+        self.broadcast_cursor(cursor, Some(&device_for_broadcast))
+            .await;
         let _ = vault_id;
         let payload = CommitResponse {
             cursor,
@@ -811,7 +778,8 @@ impl SyncCoordinator {
             encrypted_meta: String,
             ciphertext_bytes: i64,
         }
-        let base = "SELECT f.file_id AS file_id, f.revision AS revision, f.deleted_at AS deleted_at, \
+        let base =
+            "SELECT f.file_id AS file_id, f.revision AS revision, f.deleted_at AS deleted_at, \
              f.current_version_id AS current_version_id, f.encrypted_path AS encrypted_path, \
              f.encrypted_meta AS encrypted_meta, f.ciphertext_bytes AS ciphertext_bytes, \
              v.version_id AS last_version_id, v.encrypted_path AS last_encrypted_path, \
@@ -914,7 +882,8 @@ impl SyncCoordinator {
             .ok_or_else(|| ApiError::internal("restore produced no result"))?;
         let due = schedule_stats_flush(&sql, now);
         ensure_alarm_at(&self.state, due).await;
-        self.broadcast_cursor(resp.cursor, Some(&device_for_broadcast)).await;
+        self.broadcast_cursor(resp.cursor, Some(&device_for_broadcast))
+            .await;
         Ok(json_response(
             &serde_json::to_value(&resp).map_err(|e| ApiError::internal(e.to_string()))?,
             200,
@@ -930,8 +899,8 @@ impl SyncCoordinator {
         let selected = select_purge_versions(&sql, &body, now)
             .map_err(|e| ApiError::internal(e.to_string()))?;
         let (versions, deleted_file_ids) = selected;
-        let reclaimable = compute_reclaimable(&sql, &versions)
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let reclaimable =
+            compute_reclaimable(&sql, &versions).map_err(|e| ApiError::internal(e.to_string()))?;
         let deleted_versions = versions.len() as i64;
         if body.dry_run {
             let payload = PurgeResponse {
@@ -1031,8 +1000,8 @@ impl SyncCoordinator {
             .into_iter()
             .filter(|h| seen.insert(h.clone()))
             .collect();
-        let existing = existing_blob_hashes(&sql, &unique)
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let existing =
+            existing_blob_hashes(&sql, &unique).map_err(|e| ApiError::internal(e.to_string()))?;
         let missing: Vec<String> = unique
             .into_iter()
             .filter(|h| !existing.contains(h))
@@ -1238,7 +1207,7 @@ impl DurableObject for SyncCoordinator {
         let now = now_ms();
         let vault_id = kv_get(&sql, "vault_id")?.unwrap_or_default();
         if vault_id.is_empty() {
-            return Ok(Response::empty()?);
+            return Response::empty();
         }
         let mut next: Option<i64> = None;
 
@@ -1379,7 +1348,11 @@ impl DurableObject for SyncCoordinator {
                         "SELECT COALESCE(MIN(expires_at), 0) AS v FROM download_leases WHERE expires_at > ?",
                         vec![sv_i(now)],
                     )?;
-                    wake = if lease_expiry > now { lease_expiry } else { now + 2000 };
+                    wake = if lease_expiry > now {
+                        lease_expiry
+                    } else {
+                        now + 2000
+                    };
                 }
                 next = Some(next.map(|t| t.min(wake)).unwrap_or(wake));
             }
@@ -1427,11 +1400,13 @@ impl DurableObject for SyncCoordinator {
         match next {
             Some(t) => {
                 let delay = (t - now).max(0) as u64;
-                storage.set_alarm(std::time::Duration::from_millis(delay)).await?;
+                storage
+                    .set_alarm(std::time::Duration::from_millis(delay))
+                    .await?;
             }
             None => storage.delete_alarm().await?,
         }
-        Ok(Response::empty()?)
+        Response::empty()
     }
 
     async fn websocket_message(
@@ -1556,7 +1531,7 @@ struct HelloState {
 }
 
 impl SyncCoordinator {
-    async fn dispatch_do(&self, mut req: Request) -> ApiResult<Response> {
+    async fn dispatch_do(&self, req: Request) -> ApiResult<Response> {
         let path = req.path();
         let (vault_id, tail) =
             Self::parse_vault_path(&path).ok_or_else(|| ApiError::not_found("route not found"))?;
@@ -2084,9 +2059,9 @@ fn restore_tx(
     }
     let (new_encrypted_path, new_path_hash) =
         match (&body.override_encrypted_path, &body.override_path_hash) {
-        (Some(p), Some(h)) => (p.clone(), h.clone()),
-        _ => (target.encrypted_path.clone(), target.path_hash.clone()),
-    };
+            (Some(p), Some(h)) => (p.clone(), h.clone()),
+            _ => (target.encrypted_path.clone(), target.path_hash.clone()),
+        };
     let conflict = sql_one::<FileIdRow>(
         sql,
         "SELECT file_id FROM files WHERE path_hash = ? AND deleted_at IS NULL AND file_id != ?",
@@ -2252,7 +2227,8 @@ fn select_purge_versions(
                 file_id: String,
                 current_version_id: String,
             }
-            let files = sql_query::<FileRef>(sql, "SELECT file_id, current_version_id FROM files", vec![])?;
+            let files =
+                sql_query::<FileRef>(sql, "SELECT file_id, current_version_id FROM files", vec![])?;
             let mut selected = Vec::new();
             for f in files {
                 let versions = sql_query::<VersionRow>(
@@ -2334,6 +2310,7 @@ fn select_purge_versions(
 
 #[derive(Debug, Deserialize)]
 struct FileRef {
+    #[allow(dead_code)]
     file_id: String,
     current_version_id: String,
 }
@@ -2384,4 +2361,30 @@ fn purge_apply(
     }
     mark_stats_dirty(sql, now)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_chunks_tolerates_garbage() {
+        assert_eq!(parse_chunks("[\"a\",\"b\"]"), vec!["a", "b"]);
+        assert!(parse_chunks("[]").is_empty());
+        assert!(parse_chunks("not json").is_empty());
+        assert!(parse_chunks("{\"a\":1}").is_empty());
+    }
+
+    #[test]
+    fn chunk_counts_counts_duplicates() {
+        let chunks: Vec<String> = ["a", "b", "a", "a", "c"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let counts = chunk_counts(&chunks);
+        assert_eq!(counts["a"], 3);
+        assert_eq!(counts["b"], 1);
+        assert_eq!(counts.len(), 3);
+        assert!(chunk_counts(&[]).is_empty());
+    }
 }

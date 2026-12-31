@@ -3,8 +3,8 @@ use crate::util::*;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use worker::*;
 use worker::wasm_bindgen::JsValue;
+use worker::*;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -41,8 +41,8 @@ pub fn jwt_secret(env: &Env) -> ApiResult<String> {
 // ---------------------------------------------------------------------------
 
 async fn subtle_derive_bits(password: &str, salt: &[u8], iterations: u32) -> ApiResult<Vec<u8>> {
-    use js_sys::{Array, Function, Object, Reflect, Uint8Array};
     use js_sys::futures::JsFuture;
+    use js_sys::{Array, Function, Object, Reflect, Uint8Array};
     use wasm_bindgen::{JsCast, JsValue};
 
     let map_js = |_e: JsValue| ApiError::internal("web crypto operation failed");
@@ -79,8 +79,8 @@ async fn subtle_derive_bits(password: &str, salt: &[u8], iterations: u32) -> Api
             .dyn_into::<js_sys::Promise>()
             .map_err(|_| ApiError::internal("importKey did not return promise"))?,
     )
-        .await
-        .map_err(map_js)?;
+    .await
+    .map_err(map_js)?;
 
     let params = Object::new();
     Reflect::set(&params, &"name".into(), &"PBKDF2".into()).map_err(map_js)?;
@@ -97,8 +97,8 @@ async fn subtle_derive_bits(password: &str, salt: &[u8], iterations: u32) -> Api
             .dyn_into::<js_sys::Promise>()
             .map_err(|_| ApiError::internal("deriveBits did not return promise"))?,
     )
-        .await
-        .map_err(map_js)?;
+    .await
+    .map_err(map_js)?;
     let bytes = Uint8Array::new(&result);
     Ok(bytes.to_vec())
 }
@@ -117,7 +117,10 @@ pub async fn hash_password(password: &str) -> ApiResult<String> {
 pub async fn verify_password(password: &str, stored: &str) -> bool {
     let mut parts = stored.split('$');
     let algo = parts.next().unwrap_or("");
-    let iterations = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let iterations = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
     let salt = parts.next().and_then(|s| b64u_decode(s).ok());
     let expected = parts.next().and_then(|s| b64u_decode(s).ok());
     if algo != "pbkdf2_sha256" || iterations == 0 {
@@ -207,9 +210,7 @@ pub struct AuthContext {
     pub user_id: String,
     pub session_id: String,
     pub device_id: String,
-    pub platform: String,
     pub quota_bytes: i64,
-    pub via_cookie: bool,
 }
 
 pub(crate) fn check_origin(req: &Request) -> ApiResult<()> {
@@ -222,7 +223,8 @@ pub(crate) fn check_origin(req: &Request) -> ApiResult<()> {
     let req_url = req
         .url()
         .map_err(|_| ApiError::internal("invalid request url"))?;
-    let origin_url = Url::parse(&origin).map_err(|_| ApiError::forbidden("invalid Origin header"))?;
+    let origin_url =
+        Url::parse(&origin).map_err(|_| ApiError::forbidden("invalid Origin header"))?;
     if origin_url.host_str() != req_url.host_str() {
         return Err(ApiError::forbidden("Origin does not match service domain"));
     }
@@ -270,7 +272,7 @@ pub async fn authenticate(req: &Request, env: &Env) -> ApiResult<AuthContext> {
     let row = db
         .prepare(
             "SELECT s.id AS session_id, s.user_id AS user_id, s.device_id AS device_id, \
-             s.platform AS platform, s.revoked_at AS revoked_at, s.expires_at AS expires_at, \
+             s.revoked_at AS revoked_at, s.expires_at AS expires_at, \
              u.quota_bytes AS quota_bytes \
              FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?1",
         )
@@ -290,9 +292,7 @@ pub async fn authenticate(req: &Request, env: &Env) -> ApiResult<AuthContext> {
         user_id: row.user_id,
         session_id: row.session_id,
         device_id: row.device_id,
-        platform: row.platform,
         quota_bytes: row.quota_bytes,
-        via_cookie,
     })
 }
 
@@ -301,7 +301,6 @@ struct SessionAuthRow {
     session_id: String,
     user_id: String,
     device_id: String,
-    platform: String,
     revoked_at: Option<i64>,
     expires_at: i64,
     quota_bytes: i64,
@@ -316,8 +315,8 @@ pub async fn verify_turnstile(env: &Env, req: &Request, token: &str) -> ApiResul
         // Fail closed. Local development must opt in explicitly via
         // ALLOW_DEV_BYPASS=1 in .dev.vars; never set it in production.
         if env_str(env, "ALLOW_DEV_BYPASS", "") == "1" {
-        return Ok(());
-    }
+            return Ok(());
+        }
         return Err(ApiError::internal("TURNSTILE_SECRET is not configured"));
     }
     let form = format!(
@@ -327,7 +326,7 @@ pub async fn verify_turnstile(env: &Env, req: &Request, token: &str) -> ApiResul
     );
     let mut init = RequestInit::new();
     init.with_method(Method::Post);
-    let mut headers = Headers::new();
+    let headers = Headers::new();
     headers
         .set("Content-Type", "application/x-www-form-urlencoded")
         .ok();
@@ -393,8 +392,7 @@ pub fn set_auth_cookies(headers: &mut Headers, access_token: &str, refresh_token
 
 pub fn clear_auth_cookies(headers: &mut Headers) {
     let access = "access_token=; HttpOnly; Secure; SameSite=Lax; Path=/api/v1; Max-Age=0";
-    let refresh =
-        "refresh_token=; HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth; Max-Age=0";
+    let refresh = "refresh_token=; HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth; Max-Age=0";
     let _ = headers.append("Set-Cookie", access);
     let _ = headers.append("Set-Cookie", refresh);
 }
@@ -405,4 +403,70 @@ pub fn new_refresh_token() -> String {
 
 pub fn refresh_token_hash(token: &str) -> String {
     sha256_hex(token.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claims(exp: i64) -> Claims {
+        Claims {
+            sub: "usr_test".into(),
+            sid: "ses_test".into(),
+            dev: "dev_test".into(),
+            typ: "access".into(),
+            iat: exp - 900,
+            exp,
+            vlt: None,
+        }
+    }
+
+    #[test]
+    fn jwt_roundtrip() {
+        let secret = "test-secret-at-least-32-characters-long";
+        let exp = now_ms() / 1000 + 900;
+        let token = sign_jwt(secret, &claims(exp)).unwrap();
+        let verified = verify_jwt(&token, secret, "access").unwrap();
+        assert_eq!(verified.sub, "usr_test");
+        assert_eq!(verified.exp, exp);
+    }
+
+    #[test]
+    fn jwt_rejects_wrong_secret_type_expiry_and_tampering() {
+        let secret = "test-secret-at-least-32-characters-long";
+        let exp = now_ms() / 1000 + 900;
+        let token = sign_jwt(secret, &claims(exp)).unwrap();
+        assert!(verify_jwt(&token, "other-secret-at-least-32-characters!", "access").is_err());
+        assert!(verify_jwt(&token, secret, "sync").is_err());
+        let expired = sign_jwt(secret, &claims(now_ms() / 1000 - 1)).unwrap();
+        assert!(verify_jwt(&expired, secret, "access").is_err());
+        let mut tampered = token.clone();
+        tampered.push('x');
+        assert!(verify_jwt(&tampered, secret, "access").is_err());
+        assert!(verify_jwt("not.a.jwt.token", secret, "access").is_err());
+        assert!(verify_jwt("", secret, "access").is_err());
+    }
+
+    #[test]
+    fn constant_time_eq_basics() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn refresh_token_format_and_hash() {
+        let token = new_refresh_token();
+        assert!(token.starts_with("rt_"));
+        assert_ne!(token, new_refresh_token());
+        assert_eq!(refresh_token_hash(&token), refresh_token_hash(&token));
+        assert_ne!(refresh_token_hash(&token), token);
+    }
+
+    #[test]
+    fn urlencode_escapes_reserved() {
+        assert_eq!(urlencode("a b&c=d"), "a%20b%26c%3Dd");
+        assert_eq!(urlencode("safe-_.~09azAZ"), "safe-_.~09azAZ");
+    }
 }
