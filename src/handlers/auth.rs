@@ -99,7 +99,7 @@ fn session_response(
 /// Email flows are active only when the deployer configured Resend.
 /// Without it, registration auto-verifies and behavior is unchanged, so
 /// self-hosters without a mail provider are not locked out.
-fn email_configured(env: &Env) -> bool {
+pub(super) fn email_configured(env: &Env) -> bool {
     !env_str(env, "RESEND_API_KEY", "").is_empty() && !env_str(env, "EMAIL_FROM", "").is_empty()
 }
 

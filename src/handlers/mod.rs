@@ -209,6 +209,19 @@ async fn dispatch(req: Request, env: &Env) -> ApiResult<Response> {
         (Method::Post, ["auth", "forgot-password"]) => forgot_password(req, env).await,
         (Method::Post, ["auth", "reset-password"]) => reset_password(req, env).await,
         (Method::Get, ["auth", "sessions"]) => list_sessions(req, env).await,
+        (Method::Get, ["config"]) => {
+            // Public deployer config so clients need no build-time site key:
+            // the Turnstile site key is public by design. Null when unset
+            // (local dev bypass or Turnstile not configured).
+            let site_key = env_str(env, "TURNSTILE_SITE_KEY", "");
+            Ok(json_response(
+                &json!({
+                    "turnstile_site_key": if site_key.is_empty() { Value::Null } else { json!(site_key) },
+                    "email_verification_enabled": email_configured(env),
+                }),
+                200,
+            ))
+        }
         (Method::Delete, ["auth", "sessions", session_id]) => {
             revoke_session(req, env, session_id).await
         }

@@ -189,6 +189,9 @@ def main():
     status, body, _ = request("POST", "/auth/forgot-password",
         {"email": reg["email"], "turnstile_token": "dev"})
     expect(status == 200 and body["status"] == "ok", "forgot-password generic 200 without email config")
+    status, body, _ = request("GET", "/config")
+    expect(status == 200 and body["turnstile_site_key"] is None
+           and body["email_verification_enabled"] is False, "public config endpoint")
     status, body, _ = request("POST", "/auth/resend-verification", {"email": reg["email"]})
     expect(status == 200 and body["status"] == "ok", "resend-verification generic 200")
     status, body, _ = request("POST", "/auth/verify-email", {"token": "invalid-token"})
