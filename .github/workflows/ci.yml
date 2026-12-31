@@ -59,7 +59,7 @@ jobs:
           cargo clippy --target wasm32-unknown-unknown --all-targets --locked -- -D warnings
           cargo test --lib --locked
 
-        - name: cargo audit
+      - name: cargo audit
         run: |
           cargo install -q cargo-audit --locked --version 0.23.0
           cargo audit
