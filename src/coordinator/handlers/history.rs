@@ -234,11 +234,25 @@ impl SyncCoordinator {
             };
             return Ok(json_response(&serde_json::to_value(&payload)?, 200));
         }
-        let sql_tx = sql.clone();
-        run_tx(&storage, "purge", move || {
-            purge_apply(&sql_tx, &versions, &deleted_file_ids, now)
-                .map_err(|e| ApiError::internal(e.to_string()))
-        })?;
+        // Apply in batches so a huge purge does not hold one long
+        // transaction blocking the vault's sync traffic.
+        let mut batches: Vec<Vec<VersionRow>> = versions.chunks(500).map(|c| c.to_vec()).collect();
+        if batches.is_empty() {
+            batches.push(Vec::new());
+        }
+        let last = batches.len() - 1;
+        for (i, batch) in batches.into_iter().enumerate() {
+            let sql_tx = sql.clone();
+            let ids = if i == last {
+                deleted_file_ids.clone()
+            } else {
+                Vec::new()
+            };
+            run_tx(&storage, "purge", move || {
+                purge_apply(&sql_tx, &batch, &ids, now)
+                    .map_err(|e| ApiError::internal(e.to_string()))
+            })?;
+        }
         let _ = schedule_stats_flush(&sql, now);
         let _ = kv_set(&sql, "gc_due", &(now + 1000).to_string());
         ensure_alarm_at(&self.state, now + 1000).await;

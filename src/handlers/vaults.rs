@@ -358,6 +358,22 @@ pub(super) async fn create_vault(mut req: Request, env: &Env) -> ApiResult<Respo
     let envelope = body
         .key_envelope
         .ok_or_else(|| ApiError::bad_request("key_envelope is required"))?;
+    {
+        let db = env.d1("DB").map_err(db_err)?;
+        #[derive(Deserialize)]
+        struct CountRow {
+            n: i64,
+        }
+        let count = db_first::<CountRow>(
+            &db,
+            "SELECT COUNT(*) AS n FROM vaults WHERE user_id = ?1 AND deleted_at IS NULL",
+            &[js(&auth.user_id)],
+        )
+        .await?;
+        if count.map(|c| c.n).unwrap_or(0) >= 50 {
+            return Err(ApiError::bad_request("vault limit reached (50)"));
+        }
+    }
     validate_key_envelope(&envelope)?;
 
     let now = now();

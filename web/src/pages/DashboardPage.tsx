@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ApiError, api, DashboardResponse, formatBytes } from '../api'
+import { ApiError, api, clearEtagCache, DashboardResponse, formatBytes } from '../api'
 import { VaultCard } from '../components/VaultCard'
 
 export function DashboardPage({ navigate }: { navigate: (to: string) => void }) {
@@ -33,6 +33,7 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
 
   const logout = async () => {
     await api('/auth/logout', { method: 'POST', body: '{}' }).catch(() => undefined)
+    clearEtagCache()
     navigate('/login')
   }
 

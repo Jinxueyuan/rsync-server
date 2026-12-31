@@ -29,7 +29,8 @@ impl SyncCoordinator {
             return Ok(false);
         };
         kv_set(sql, "last_retention_check", &now.to_string())?;
-        let cutoff = now - policy.retention_days * 86_400_000;
+        let retention_days = policy.retention_days.clamp(1, 3650);
+        let cutoff = now.saturating_sub(retention_days.saturating_mul(86_400_000));
         // One query for every file's prunable history: rank non-current
         // versions per file, select those too old or beyond the keep count.
         let selected: Vec<VersionRow> = sql_query(
@@ -40,7 +41,7 @@ impl SyncCoordinator {
                WHERE v.version_id != f.current_version_id AND NOT (f.deleted_at IS NOT NULL AND v.is_deleted = 0 AND v.revision = \
                    (SELECT MAX(revision) FROM file_versions WHERE file_id = v.file_id AND is_deleted = 0))) \
              WHERE created_at < ? OR rn > ?"),
-            vec![sv_i(cutoff), sv_i(policy.max_versions.max(1))],
+            vec![sv_i(cutoff), sv_i(policy.max_versions.clamp(1, 1000))],
         )?;
         if selected.is_empty() {
             return Ok(false);
@@ -233,12 +234,19 @@ pub(super) fn compute_reclaimable(sql: &SqlStorage, versions: &[VersionRow]) -> 
         }
     }
     let mut total = 0i64;
-    for (hash, occ) in occurrences {
-        if let Some(blob) = sql_one::<BlobRow>(
+    let hashes: Vec<String> = occurrences.keys().cloned().collect();
+    for batch in hashes.chunks(100) {
+        let placeholders = vec!["?"; batch.len()].join(",");
+        let rows = sql_query::<BlobRow>(
             sql,
-            "SELECT hash, size_bytes, ref_count, orphaned_at, deleting_at, created_at FROM blobs WHERE hash = ?",
-            vec![sv_s(&hash)],
-        )? {
+            &format!(
+                "SELECT hash, size_bytes, ref_count, orphaned_at, deleting_at, created_at \
+                 FROM blobs WHERE hash IN ({placeholders})"
+            ),
+            batch.iter().map(|h| sv_s(h)).collect(),
+        )?;
+        for blob in rows {
+            let occ = occurrences.get(&blob.hash).copied().unwrap_or(0);
             if blob.ref_count - occ <= 0 {
                 total += blob.size_bytes;
             }

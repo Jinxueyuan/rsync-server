@@ -129,6 +129,13 @@ impl SyncCoordinator {
             }
             Some(_) => {}
         }
+        // One live lease per hash: re-leasing refreshes instead of stacking
+        // rows that could keep a blob alive indefinitely.
+        sql_exec(
+            &sql,
+            "DELETE FROM download_leases WHERE hash = ?",
+            vec![sv_s(hash)],
+        )?;
         sql_exec(
             &sql,
             "INSERT INTO download_leases (hash, expires_at) VALUES (?, ?)",

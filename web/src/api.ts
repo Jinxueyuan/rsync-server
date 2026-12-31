@@ -65,6 +65,12 @@ const NO_REFRESH_PATHS = ['/auth/login', '/auth/register', '/auth/refresh', '/au
 // 304 with no body and reuse the cached parse.
 const etagCache = new Map<string, { etag: string; body: unknown }>()
 
+/** Drop cached ETags on logout/account switch so a different account never
+ * revalidates against the previous account's payload. */
+export function clearEtagCache() {
+  etagCache.clear()
+}
+
 export async function api<T>(path: string, init: RequestInit = {}, retry = true): Promise<T> {
   const isGet = !init.method || init.method === 'GET'
   const cached = isGet ? etagCache.get(path) : undefined

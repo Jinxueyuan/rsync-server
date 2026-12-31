@@ -238,6 +238,13 @@ fn validate_upsert(m: &CommitMutation) -> ApiResult<UpsertFields<'_>> {
     if chunks.len() > MAX_CHUNKS_PER_MUTATION {
         return Err(ApiError::bad_request("too many chunks in one mutation"));
     }
+    // Repeated references to one hash inflate stored metadata without
+    // storing data; cap distinct chunks per mutation as well.
+    if chunks.iter().collect::<HashSet<_>>().len() > 8192 {
+        return Err(ApiError::bad_request(
+            "too many distinct chunks in one mutation",
+        ));
+    }
     if encrypted_path.len() > MAX_ENCRYPTED_PATH_LEN
         || encrypted_meta.len() > MAX_ENCRYPTED_META_LEN
     {
@@ -726,7 +733,23 @@ pub(super) fn restore_tx(
             _ => (target.encrypted_path.clone(), target.path_hash.clone()),
         };
     check_path_conflict(sql, &new_path_hash, file_id)?;
-    acquire_chunks(sql, &parse_chunks(&target.chunks_json))?;
+    // Refuse to create a current version pointing at GC'd/missing blobs.
+    let target_chunks = parse_chunks(&target.chunks_json);
+    let unique: Vec<String> = target_chunks
+        .iter()
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let existing = existing_blob_hashes(sql, &unique)?;
+    let missing: Vec<String> = unique
+        .into_iter()
+        .filter(|h| !existing.contains(h))
+        .collect();
+    if !missing.is_empty() {
+        return Err(ApiError::missing_blobs(missing));
+    }
+    acquire_chunks(sql, &target_chunks)?;
 
     let new_revision = file.revision + 1;
     let new_version_id = new_id("ver");

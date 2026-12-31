@@ -74,6 +74,13 @@ impl SyncCoordinator {
             _ => return Err(ApiError::session_revoked("session revoked")),
         }
 
+        if self.state.get_websockets().len() >= 20 {
+            return Err(ApiError::new(
+                429,
+                "rate_limited",
+                "too many websocket connections for this vault",
+            ));
+        }
         let pair = WebSocketPair::new()?;
         let tag = format!("dev:{}", claims.dev);
         let sid_tag = format!("sid:{}", claims.sid);
