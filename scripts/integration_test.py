@@ -189,6 +189,9 @@ def main():
     status, body, _ = request("POST", "/auth/forgot-password",
         {"email": reg["email"], "turnstile_token": "dev"})
     expect(status == 200 and body["status"] == "ok", "forgot-password generic 200 without email config")
+    status, body, _ = request("GET", "/health")
+    expect(status == 200 and body["status"] == "ok" and body["db"] == "ok"
+           and body["version"], "health endpoint ok")
     status, body, _ = request("GET", "/config")
     expect(status == 200 and body["turnstile_site_key"] is None
            and body["email_verification_enabled"] is False, "public config endpoint")
@@ -352,6 +355,54 @@ def main():
     ]}, token=access)
     expect(status == 200 and [r["revision"] for r in body["results"]] == [1, 2, 3, 1],
            "batch commit mutations observe each other")
+
+    # Concurrent upload of the same blob: both succeed (idempotent), then
+    # a commit referencing it lands and shows up in changes.
+    race_blob = b"\x01" + os.urandom(149)
+    race_hash = sha256_hex(race_blob)
+    upload_results = []
+    upload_barrier = threading.Barrier(2)
+    def race_upload():
+        upload_barrier.wait()
+        upload_results.append(request("PUT", f"/vaults/{vid}/blobs/{race_hash}",
+                                      token=access, raw=race_blob))
+    threads = [threading.Thread(target=race_upload) for _ in range(2)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    upload_statuses = sorted(r[0] for r in upload_results)
+    expect(all(s in (200, 201) for s in upload_statuses),
+           f"concurrent same-blob upload both succeed: {upload_statuses}")
+    race_file = "fil_" + ulid()
+    status, body, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": device_id, "mutations": [
+        {**mutation, "file_id": race_file, "base_revision": 0,
+         "path_hash": sha256_hex(b"docs/race-upload.md"),
+         "encrypted_path": b64u(b"encrypted-race-path"),
+         "ciphertext_bytes": len(race_blob), "chunks": [race_hash]}
+    ]}, token=access)
+    expect(status == 200, "commit referencing concurrently uploaded blob")
+    status, body, _ = request("GET", f"/vaults/{vid}/changes?after_cursor=0&limit=200", token=access)
+    expect(any(c["file_id"] == race_file for c in body["changes"]),
+           "concurrently uploaded blob commit in changes")
+
+    # Concurrent commits racing for the same path at the same
+    # base_revision: exactly one wins, the other conflicts.
+    commit_results = []
+    commit_barrier = threading.Barrier(2)
+    race_path = sha256_hex(b"docs/race-commit.md")
+    def race_commit():
+        commit_barrier.wait()
+        commit_results.append(request("POST", f"/vaults/{vid}/commits",
+            {"device_id": device_id, "mutations": [
+                {**mutation, "file_id": "fil_" + ulid(), "base_revision": 0,
+                 "path_hash": race_path,
+                 "encrypted_path": b64u(b"encrypted-race-commit-path")}]},
+            token=access))
+    threads = [threading.Thread(target=race_commit) for _ in range(2)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    commit_statuses = sorted(r[0] for r in commit_results)
+    expect(commit_statuses == [200, 409],
+           f"concurrent commit exactly one winner: {commit_statuses}")
 
     # WebSocket realtime protocol test.
     asyncio.run(ws_test(vid, access, refresh, device_id, mutation, path_hash, other_file, reg))

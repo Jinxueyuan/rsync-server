@@ -182,7 +182,13 @@
 
 ---
 
-### 2.5 邮箱验证与密码重置（部署者配置邮件后启用）
+### 2.5 公开配置、健康检查与管理端点
+
+- **`GET /api/v1/config`**（无需鉴权）：返回 `{"turnstile_site_key": "<site key>" | null, "email_verification_enabled": bool}`。部署者把 site key 配在 Worker var `TURNSTILE_SITE_KEY`（公开值），客户端运行时拉取渲染 Turnstile widget。
+- **`GET /api/v1/health`**（无需鉴权）：`{status, db, version}`，D1 不可达时 `503`。
+- **管理端点**（部署者 `ADMIN_TOKEN` secret 启用，未配置返回 `404`，`Authorization: Bearer <ADMIN_TOKEN>`）：`GET /api/v1/admin/stats`、`GET /api/v1/admin/users`、`PATCH /api/v1/admin/users/:userId`（`{quota_bytes, disabled}`，禁用吊销全部 session 并阻止 login/refresh，登录返回 `403 account_disabled`）、`GET /api/v1/admin/export`（D1 元数据全量 JSON，不含 R2 密文块）。
+
+### 2.6 邮箱验证与密码重置（部署者配置邮件后启用）
 
 部署者配置 `RESEND_API_KEY` 与 `EMAIL_FROM`（secret/vars）后启用；未配置时注册直接可用、忘记密码接口恒返回通用成功（不发送邮件），保持自托管零配置。token 为 32 字节随机值，服务端只存 SHA-256 哈希，一次性消费。
 

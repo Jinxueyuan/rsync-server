@@ -8,10 +8,12 @@ use serde_json::{json, Value};
 use worker::wasm_bindgen::JsValue;
 use worker::*;
 
+mod admin;
 mod auth;
 mod blobs;
 mod vaults;
 
+use admin::*;
 use auth::*;
 use blobs::*;
 use vaults::*;
@@ -209,6 +211,11 @@ async fn dispatch(req: Request, env: &Env) -> ApiResult<Response> {
         (Method::Post, ["auth", "forgot-password"]) => forgot_password(req, env).await,
         (Method::Post, ["auth", "reset-password"]) => reset_password(req, env).await,
         (Method::Get, ["auth", "sessions"]) => list_sessions(req, env).await,
+        (Method::Get, ["health"]) => health(env).await,
+        (Method::Get, ["admin", "stats"]) => admin_stats(req, env).await,
+        (Method::Get, ["admin", "users"]) => admin_users(req, env).await,
+        (Method::Patch, ["admin", "users", user_id]) => admin_patch_user(req, env, user_id).await,
+        (Method::Get, ["admin", "export"]) => admin_export(req, env).await,
         (Method::Get, ["config"]) => {
             // Public deployer config so clients need no build-time site key:
             // the Turnstile site key is public by design. Null when unset

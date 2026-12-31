@@ -466,6 +466,7 @@ pub(super) struct UserRow {
     password_hash: String,
     quota_bytes: i64,
     email_verified_at: Option<i64>,
+    disabled_at: Option<i64>,
 }
 
 pub(super) async fn login(mut req: Request, env: &Env) -> ApiResult<Response> {
@@ -504,7 +505,7 @@ pub(super) async fn login(mut req: Request, env: &Env) -> ApiResult<Response> {
     .await?;
     let user = db_first::<UserRow>(
         &db,
-        "SELECT id, email, password_hash, quota_bytes, email_verified_at FROM users WHERE email = ?1",
+        "SELECT id, email, password_hash, quota_bytes, email_verified_at, disabled_at FROM users WHERE email = ?1",
         &[js(&email)],
     )
     .await?;
@@ -518,6 +519,13 @@ pub(super) async fn login(mut req: Request, env: &Env) -> ApiResult<Response> {
         return Err(ApiError::unauthorized("invalid email or password"));
     }
     // Only revealed after the password checks out, to avoid enumeration.
+    if user.disabled_at.is_some() {
+        return Err(ApiError::new(
+            403,
+            "account_disabled",
+            "account is disabled",
+        ));
+    }
     if email_configured(env) && user.email_verified_at.is_none() {
         return Err(ApiError::new(
             403,
@@ -564,6 +572,7 @@ pub(super) struct SessionRow {
     platform: String,
     expires_at: i64,
     revoked_at: Option<i64>,
+    user_disabled_at: Option<i64>,
 }
 
 pub(super) async fn refresh(mut req: Request, env: &Env) -> ApiResult<Response> {
@@ -596,8 +605,10 @@ pub(super) async fn refresh(mut req: Request, env: &Env) -> ApiResult<Response> 
 
     let session = db_first::<SessionRow>(
         &db,
-        "SELECT id, user_id, device_id, platform, expires_at, revoked_at \
-             FROM sessions WHERE refresh_token_hash = ?1",
+        "SELECT s.id, s.user_id, s.device_id, s.platform, s.expires_at, s.revoked_at, \
+                u.disabled_at AS user_disabled_at \
+             FROM sessions s JOIN users u ON u.id = s.user_id \
+             WHERE s.refresh_token_hash = ?1",
         &[js(&token_hash)],
     )
     .await?;
@@ -633,6 +644,13 @@ pub(super) async fn refresh(mut req: Request, env: &Env) -> ApiResult<Response> 
     };
     if session.revoked_at.is_some() || session.expires_at <= now {
         return Err(ApiError::session_revoked("session revoked or expired"));
+    }
+    if session.user_disabled_at.is_some() {
+        return Err(ApiError::new(
+            403,
+            "account_disabled",
+            "account is disabled",
+        ));
     }
 
     let new_refresh = new_refresh_token();
@@ -704,7 +722,12 @@ pub(super) struct HistoryRow {
 
 /// Best-effort: close the session's websockets in every vault DO so
 /// revocation/logout disconnects realtime clients immediately.
-async fn close_session_websockets(env: &Env, db: &d1::D1Database, user_id: &str, session_id: &str) {
+pub(super) async fn close_session_websockets(
+    env: &Env,
+    db: &d1::D1Database,
+    user_id: &str,
+    session_id: &str,
+) {
     #[derive(Deserialize)]
     struct VaultIdRow {
         id: String,

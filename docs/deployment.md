@@ -93,11 +93,34 @@ the Turnstile widget.
 | `SOCKET_AUTH_SECONDS` | var | no (900) | WebSocket re-authentication interval, clamped 60..86400. |
 | `DEFAULT_RETENTION_DAYS` | var | no (30) | Default deleted-file retention for new vaults. |
 | `DEFAULT_MAX_VERSIONS_PER_FILE` | var | no (30) | Default version cap for new vaults. |
+| `ADMIN_TOKEN` | secret | optional | Enables `/api/v1/admin/*` (stats, user quota/disable, metadata export). Unset = endpoints return 404. |
 | `ALLOW_DEV_BYPASS` | `.dev.vars` only | never in production | Accepts any non-empty Turnstile token locally. |
 
 Structured event logs (GC, quota, rate limits, refresh replay) are
 retained in Workers Logs via the `observability` block in
 `wrangler.jsonc`.
+
+## Admin API and backup
+
+Set the `ADMIN_TOKEN` secret to enable deployer-only endpoints
+(`Authorization: Bearer <ADMIN_TOKEN>`):
+
+- `GET /api/v1/admin/stats` — user/vault/session counts and total usage.
+- `GET /api/v1/admin/users` — accounts with quota and usage.
+- `PATCH /api/v1/admin/users/:userId` — `{quota_bytes, disabled}`;
+  disabling revokes all sessions and blocks login/refresh.
+- `GET /api/v1/admin/export` — full D1 metadata dump as JSON
+  (includes password hashes and wrapped key envelopes; store it like a
+  secret). Ciphertext blobs live in R2 and are not included.
+
+`GET /api/v1/health` (no auth) returns `{status, db, version}` for
+uptime monitoring.
+
+Backup recipe: schedule `GET /api/v1/admin/export` (or
+`wrangler d1 export sync-db --remote`) plus an R2 bucket sync
+(e.g. `rclone sync` against the R2 S3 endpoint). Restore = apply
+migrations to a fresh D1, import the dump, sync blobs back, redeploy
+with the same `JWT_SECRET` if you want existing sessions to survive.
 
 ## Upgrading
 
