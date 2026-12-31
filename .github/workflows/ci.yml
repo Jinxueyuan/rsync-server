@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Build, typecheck, integration test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Frontend typecheck and build
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Built dashboard assets are in sync with web/src
+        run: |
+          if [ -n "$(git status --porcelain -- public)" ]; then
+            git status --porcelain -- public
+            echo "::error::public/ is out of sync with web/src; run 'npm run build' in web/ and commit the result"
+            exit 1
+          fi
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format, clippy, unit tests
+        run: |
+          cargo fmt --check
+          cargo clippy --target wasm32-unknown-unknown --all-targets --locked -- -D warnings
+          cargo test --lib --locked
+
+      - name: Install worker-build and wrangler
+        run: |
+          cargo install worker-build --locked --version 0.10.0
+          npm install -g wrangler@4
+
+      - name: Build worker and run integration tests
+        run: |
+          worker-build --release
+          printf 'JWT_SECRET=ci-only-test-secret-at-least-32-chars-long\nALLOW_DEV_BYPASS=1\n' > .dev.vars
+          wrangler d1 migrations apply sync-db --local
+          wrangler dev --port 8787 --ip 127.0.0.1 > /tmp/wrangler.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf -o /dev/null http://127.0.0.1:8787/ && break; sleep 2; done
+          pip install websockets
+          python scripts/integration_test.py
