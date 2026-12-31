@@ -110,17 +110,13 @@ pub(super) async fn upload_blob(
         .map_err(db_err)?
         .run()
         .await;
-    let reserved = db
-        .prepare(
-            "INSERT INTO quota_reservations (id, user_id, vault_id, hash, bytes, expires_at, created_at) \
+    let reserved = db_run(&db, "INSERT INTO quota_reservations (id, user_id, vault_id, hash, bytes, expires_at, created_at) \
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 \
              WHERE (SELECT COALESCE(SUM(used_bytes), 0) FROM vaults \
                     WHERE user_id = ?2 AND deleted_at IS NULL) \
                  + (SELECT COALESCE(SUM(bytes), 0) FROM quota_reservations \
                     WHERE user_id = ?2 AND expires_at > ?7) \
-                 + ?5 <= ?8",
-        )
-        .bind(&[
+                 + ?5 <= ?8", &[
             js(&reservation_id),
             js(&auth.user_id),
             js(vault_id),
@@ -129,11 +125,7 @@ pub(super) async fn upload_blob(
             ji(now + QUOTA_RESERVATION_TTL_MS),
             ji(now),
             ji(auth.quota_bytes),
-        ])
-        .map_err(db_err)?
-        .run()
-        .await
-        .map_err(db_err)?;
+        ]).await?;
     let reserved_ok = reserved
         .meta()
         .ok()
@@ -142,13 +134,8 @@ pub(super) async fn upload_blob(
         .unwrap_or(0)
         > 0;
     if !reserved_ok {
-        let used_row = db
-            .prepare("SELECT COALESCE(SUM(used_bytes), 0) AS used FROM vaults WHERE user_id = ?1 AND deleted_at IS NULL")
-            .bind(&[js(&auth.user_id)])
-            .map_err(db_err)?
-            .first::<UsedRow>(None)
-            .await
-            .map_err(db_err)?;
+        let used_row = db_first::<UsedRow>(&db, "SELECT COALESCE(SUM(used_bytes), 0) AS used FROM vaults WHERE user_id = ?1 AND deleted_at IS NULL", &[js(&auth.user_id)]).await?;
+        log_event("quota_exceeded", json!({ "vault_id": vault_id }));
         return Err(ApiError::quota_exceeded(
             auth.quota_bytes,
             used_row.map(|r| r.used).unwrap_or(0),

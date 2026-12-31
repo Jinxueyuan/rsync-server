@@ -99,9 +99,9 @@ pub(super) async fn authenticate_vault(
         v_created_at: Option<i64>,
     }
     let db = env.d1("DB").map_err(db_err)?;
-    let row = db
-        .prepare(
-            "SELECT s.id AS session_id, s.user_id AS user_id, s.device_id AS device_id, \
+    let row = db_first::<Row>(
+        &db,
+        "SELECT s.id AS session_id, s.user_id AS user_id, s.device_id AS device_id, \
              s.revoked_at AS revoked_at, \
              s.expires_at AS session_expires_at, u.quota_bytes AS quota_bytes, \
              v.id AS v_id, v.user_id AS v_user_id, v.name AS v_name, \
@@ -117,12 +117,9 @@ pub(super) async fn authenticate_vault(
              FROM sessions s JOIN users u ON u.id = s.user_id \
              LEFT JOIN vaults v ON v.id = ?2 \
              WHERE s.id = ?1",
-        )
-        .bind(&[js(&claims.sid), js(vault_id)])
-        .map_err(db_err)?
-        .first::<Row>(None)
-        .await
-        .map_err(db_err)?;
+        &[js(&claims.sid), js(vault_id)],
+    )
+    .await?;
     let Some(row) = row else {
         return Err(ApiError::session_revoked("session not found"));
     };
@@ -183,20 +180,10 @@ pub(super) async fn dashboard_vaults(req: Request, env: &Env) -> ApiResult<Respo
         last_synced_at: Option<i64>,
         created_at: i64,
     }
-    let rows = db
-        .prepare(
-            "SELECT id, name, key_version, used_bytes, current_bytes, history_bytes, \
+    let rows = db_all::<DashboardRow>(&db, "SELECT id, name, key_version, used_bytes, current_bytes, history_bytes, \
              reclaiming_bytes, file_count, version_count, retention_days, max_versions, \
              last_synced_at, created_at \
-             FROM vaults WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 200",
-        )
-        .bind(&[js(&auth.user_id)])
-        .map_err(db_err)?
-        .all()
-        .await
-        .map_err(db_err)?
-        .results::<DashboardRow>()
-        .map_err(db_err)?;
+             FROM vaults WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 200", &[js(&auth.user_id)]).await?;
 
     let mut total_used = 0i64;
     let mut total_current = 0i64;
@@ -304,13 +291,7 @@ pub(super) async fn ensure_unique_vault_name(
             vec![js(user_id), js(name)],
         ),
     };
-    let row = db
-        .prepare(sql)
-        .bind(&bind)
-        .map_err(db_err)?
-        .first::<ExistsRow>(None)
-        .await
-        .map_err(db_err)?;
+    let row = db_first::<ExistsRow>(db, sql, &bind).await?;
     if row.is_some() {
         return Err(ApiError::new(
             409,
@@ -528,12 +509,12 @@ pub(super) async fn do_internal_json(
 pub(super) async fn delete_vault(req: Request, env: &Env, vault_id: &str) -> ApiResult<Response> {
     let (_auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
     let db = env.d1("DB").map_err(db_err)?;
-    db.prepare("UPDATE vaults SET deleted_at = ?1 WHERE id = ?2")
-        .bind(&[ji(now()), js(vault_id)])
-        .map_err(db_err)?
-        .run()
-        .await
-        .map_err(db_err)?;
+    db_run(
+        &db,
+        "UPDATE vaults SET deleted_at = ?1 WHERE id = ?2",
+        &[ji(now()), js(vault_id)],
+    )
+    .await?;
     // Notify the coordinator to close websockets and run batched cleanup.
     let _ = do_internal_json(env, vault_id, Method::Post, "/_internal/vault-delete", None).await;
     Ok(json_response(&json!({ "status": "deleting" }), 202))

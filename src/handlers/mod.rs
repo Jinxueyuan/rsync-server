@@ -69,6 +69,44 @@ fn db_err(e: impl std::fmt::Display) -> ApiError {
     ApiError::internal(format!("database error: {e}"))
 }
 
+/// D1 query helpers: one call instead of prepare/bind/map_err chains.
+async fn db_first<T: for<'de> Deserialize<'de>>(
+    db: &d1::D1Database,
+    sql: &str,
+    binds: &[JsValue],
+) -> ApiResult<Option<T>> {
+    db.prepare(sql)
+        .bind(binds)
+        .map_err(db_err)?
+        .first::<T>(None)
+        .await
+        .map_err(db_err)
+}
+
+async fn db_all<T: for<'de> Deserialize<'de>>(
+    db: &d1::D1Database,
+    sql: &str,
+    binds: &[JsValue],
+) -> ApiResult<Vec<T>> {
+    db.prepare(sql)
+        .bind(binds)
+        .map_err(db_err)?
+        .all()
+        .await
+        .map_err(db_err)?
+        .results::<T>()
+        .map_err(db_err)
+}
+
+async fn db_run(db: &d1::D1Database, sql: &str, binds: &[JsValue]) -> ApiResult<d1::D1Result> {
+    db.prepare(sql)
+        .bind(binds)
+        .map_err(db_err)?
+        .run()
+        .await
+        .map_err(db_err)
+}
+
 fn client_ip(req: &Request) -> String {
     req.headers()
         .get("CF-Connecting-IP")
@@ -92,21 +130,22 @@ async fn check_rate_limit(
     }
     let now = now();
     let window_start = now - now.rem_euclid(window_ms);
-    let row = db
-        .prepare(
-            "INSERT INTO auth_rate_limits (key, window_start, count) VALUES (?1, ?2, 1) \
+    let row = db_first::<CountRow>(
+        db,
+        "INSERT INTO auth_rate_limits (key, window_start, count) VALUES (?1, ?2, 1) \
              ON CONFLICT(key) DO UPDATE SET \
                count = CASE WHEN window_start = ?2 THEN count + 1 ELSE 1 END, \
                window_start = ?2 \
              RETURNING count",
-        )
-        .bind(&[js(key), ji(window_start)])
-        .map_err(db_err)?
-        .first::<CountRow>(None)
-        .await
-        .map_err(db_err)?;
+        &[js(key), ji(window_start)],
+    )
+    .await?;
     let count = row.map(|r| r.count).unwrap_or(1);
     if count > limit {
+        log_event(
+            "rate_limited",
+            json!({ "limit": limit, "window_ms": window_ms }),
+        );
         let retry_after = ((window_start + window_ms - now).max(0) / 1000) as u64 + 1;
         return Err(ApiError::rate_limited(retry_after));
     }

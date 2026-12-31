@@ -76,9 +76,12 @@
 | `404` | `not_found` | Vault、文件、历史版本或密文块不存在 |
 | `409` | `stale_revision` | 提交或恢复时 `base_revision` / `expected_revision` 落后；客户端拉取 `/changes` 并在本地解密执行三方合并与冲突副本处理 |
 | `409` | `path_conflict` | 恢复已删除文件时 `path_hash` 命中活跃文件；客户端在本地解密重命名并携带 `override_encrypted_path` 与 `override_path_hash` 重新提交 |
+| `409` | `conflict` | 通用冲突：并发重复刷新（见 2.3）、Vault 名或邮箱已存在、密文块正在被 GC 回收；客户端按具体场景重试或提示用户 |
 | `409` | `missing_blobs` | `commit` 引用的密文块尚未落盘 R2；客户端依据 `details.missing` 列表补传缺失块后重试提交 |
 | `413` | `quota_exceeded` | 账号总密文占用超出 `quota_bytes`；客户端暂停上传并提示用户清理历史版本 |
 | `429` | `rate_limited` | 触发接口限流；客户端严格按响应头 `Retry-After`（秒）等待后重试 |
+
+服务端硬性限流（D1 固定窗口，Turnstile 通过后计数）：登录同一 IP+邮箱 20 次/10 分钟、同一 IP 60 次/10 分钟；注册同一 IP 20 次/小时。请求体上限：JSON 256KiB（可选体接口 16KiB）、密码 ≤1024 字节、单次 commit ≤65536 个 chunk 引用、单块 ≤2MiB；超限返回 `400 bad_request`。
 
 ---
 
@@ -137,7 +140,8 @@
   "refresh_token": "rt_new..."
 }
 ```
-> 约束：刷新成功后旧 `refresh_token` 立即失效；若服务端检测到已轮换的旧令牌被重放，立即吊销该 `session_id` 并返回 `401 session_revoked`。
+> 约束：刷新成功后旧 `refresh_token` 立即失效；若服务端检测到已轮换的旧令牌被重放，吊销该 `session_id` 并返回 `401 session_revoked`。
+> 并发例外：两个并发刷新使用同一令牌时只有一个成功；输家（包括轮换后 3 秒宽限窗口内才开始处理的重复请求）返回 `409 conflict` 且不吊销会话，客户端应改用最新令牌重试，不要把 409 当作登录失效。客户端仍应做单飞（single-flight）刷新，避免无谓并发。
 
 ### 2.4 退出登录与设备会话管理
 
@@ -165,6 +169,8 @@
 ## 3. Vault、密钥信封与看板统计接口
 
 ### 3.1 获取分 Vault 容量看板汇总（直读 D1）
+
+响应带 `ETag`（payload 哈希）；客户端轮询时携带 `If-None-Match`，无变化时服务端返回 `304` 无 body。
 
 - **端点**：`GET /api/v1/dashboard/vaults`
 - **鉴权**：必需
@@ -298,7 +304,7 @@
 - **请求头**：
   - `Content-Type: application/octet-stream`
   - `Content-Length: <bytes>`（单块上限固定 `2,097,193` 字节，即 2 MiB 明文 + 41 字节加密头尾封装）
-- **服务端行为**：先校验账号未超配额，将请求体流式写入 R2 对象 `vaults/{vaultId}/{ciphertextSha256}`，并在 DO 中登记块存在（若已存在则幂等返回 `200 OK`）。
+- **服务端行为**：先校验账号未超配额（原子预留，并发上传不会超卖），校验请求体 `sha256 == ciphertextSha256`（不一致返回 `400 bad_request` 且不落盘），将请求体写入 R2 对象 `vaults/{vaultId}/{ciphertextSha256}`，并在 DO 中登记块存在（若已存在则幂等返回 `200 OK`；块正在被 GC 回收时返回 `409 conflict`，客户端稍后重试）。
 - **响应（`201 Created` / `200 OK`）**：
 ```json
 {

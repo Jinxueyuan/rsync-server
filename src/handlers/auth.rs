@@ -113,13 +113,8 @@ pub(super) async fn register(mut req: Request, env: &Env) -> ApiResult<Response>
         3_600_000,
     )
     .await?;
-    let existing = db
-        .prepare("SELECT id FROM users WHERE email = ?1")
-        .bind(&[js(&email)])
-        .map_err(db_err)?
-        .first::<EmailRow>(None)
-        .await
-        .map_err(db_err)?;
+    let existing =
+        db_first::<EmailRow>(&db, "SELECT id FROM users WHERE email = ?1", &[js(&email)]).await?;
     if existing.is_some() {
         return Err(ApiError::bad_request("email already registered"));
     }
@@ -211,13 +206,12 @@ pub(super) async fn login(mut req: Request, env: &Env) -> ApiResult<Response> {
         600_000,
     )
     .await?;
-    let user = db
-        .prepare("SELECT id, email, password_hash, quota_bytes FROM users WHERE email = ?1")
-        .bind(&[js(&email)])
-        .map_err(db_err)?
-        .first::<UserRow>(None)
-        .await
-        .map_err(db_err)?;
+    let user = db_first::<UserRow>(
+        &db,
+        "SELECT id, email, password_hash, quota_bytes FROM users WHERE email = ?1",
+        &[js(&email)],
+    )
+    .await?;
     let Some(user) = user else {
         // Run the same PBKDF2 work as a real account so response timing
         // does not reveal whether the email is registered.
@@ -283,41 +277,39 @@ pub(super) async fn refresh(mut req: Request, env: &Env) -> ApiResult<Response> 
     let token_hash = refresh_token_hash(&token);
     let db = env.d1("DB").map_err(db_err)?;
 
-    let session = db
-        .prepare(
-            "SELECT id, user_id, device_id, platform, expires_at, revoked_at \
+    let session = db_first::<SessionRow>(
+        &db,
+        "SELECT id, user_id, device_id, platform, expires_at, revoked_at \
              FROM sessions WHERE refresh_token_hash = ?1",
-        )
-        .bind(&[js(&token_hash)])
-        .map_err(db_err)?
-        .first::<SessionRow>(None)
-        .await
-        .map_err(db_err)?;
+        &[js(&token_hash)],
+    )
+    .await?;
 
     let now = now();
     let Some(session) = session else {
         // Detect replay of an already rotated refresh token.
-        let hist = db
-            .prepare(
-                "SELECT session_id, rotated_at FROM refresh_token_history WHERE token_hash = ?1",
-            )
-            .bind(&[js(&token_hash)])
-            .map_err(db_err)?
-            .first::<HistoryRow>(None)
-            .await
-            .map_err(db_err)?;
+        let hist = db_first::<HistoryRow>(
+            &db,
+            "SELECT session_id, rotated_at FROM refresh_token_history WHERE token_hash = ?1",
+            &[js(&token_hash)],
+        )
+        .await?;
         if let Some(h) = hist {
             if now - h.rotated_at <= REFRESH_REPLAY_GRACE_MS {
                 return Err(ApiError::conflict(
                     "refresh token was already rotated; retry with the newest token",
                 ));
             }
-            db.prepare("UPDATE sessions SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL")
-                .bind(&[ji(now), js(&h.session_id)])
-                .map_err(db_err)?
-                .run()
-                .await
-                .map_err(db_err)?;
+            log_event(
+                "refresh_replay_revoked",
+                json!({ "session_id": h.session_id }),
+            );
+            db_run(
+                &db,
+                "UPDATE sessions SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+                &[ji(now), js(&h.session_id)],
+            )
+            .await?;
         }
         return Err(ApiError::session_revoked("refresh token invalid or reused"));
     };
@@ -330,16 +322,13 @@ pub(super) async fn refresh(mut req: Request, env: &Env) -> ApiResult<Response> 
     // Compare-and-swap on the old hash: two concurrent refreshes of the same
     // token must not both succeed (the loser would later look like a replay
     // and get the whole session revoked).
-    let cas = db
-        .prepare(
-            "UPDATE sessions SET refresh_token_hash = ?1, last_active_at = ?2 \
+    let cas = db_run(
+        &db,
+        "UPDATE sessions SET refresh_token_hash = ?1, last_active_at = ?2 \
              WHERE id = ?3 AND refresh_token_hash = ?4 AND revoked_at IS NULL AND expires_at > ?2",
-        )
-        .bind(&[js(&new_hash), ji(now), js(&session.id), js(&token_hash)])
-        .map_err(db_err)?
-        .run()
-        .await
-        .map_err(db_err)?;
+        &[js(&new_hash), ji(now), js(&session.id), js(&token_hash)],
+    )
+    .await?;
     let changed = cas
         .meta()
         .ok()
@@ -355,15 +344,13 @@ pub(super) async fn refresh(mut req: Request, env: &Env) -> ApiResult<Response> 
             "refresh token was already rotated; retry with the newest token",
         ));
     }
-    db.prepare(
+    db_run(
+        &db,
         "INSERT OR REPLACE INTO refresh_token_history (token_hash, session_id, rotated_at) \
          VALUES (?1, ?2, ?3)",
+        &[js(&token_hash), js(&session.id), ji(now)],
     )
-    .bind(&[js(&token_hash), js(&session.id), ji(now)])
-    .map_err(db_err)?
-    .run()
-    .await
-    .map_err(db_err)?;
+    .await?;
 
     let secret = jwt_secret(env)?;
     let claims = Claims {
@@ -434,24 +421,23 @@ pub(super) async fn logout(mut req: Request, env: &Env) -> ApiResult<Response> {
             .or(cookie_refresh);
         if let Some(tok) = token {
             let hash = refresh_token_hash(&tok);
-            let row = db
-                .prepare("SELECT id FROM sessions WHERE refresh_token_hash = ?1")
-                .bind(&[js(&hash)])
-                .map_err(db_err)?
-                .first::<IdRow>(None)
-                .await
-                .map_err(db_err)?;
+            let row = db_first::<IdRow>(
+                &db,
+                "SELECT id FROM sessions WHERE refresh_token_hash = ?1",
+                &[js(&hash)],
+            )
+            .await?;
             session_id = row.map(|r| r.id);
         }
     }
     if let Some(sid) = session_id {
         let now = now();
-        db.prepare("UPDATE sessions SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL")
-            .bind(&[ji(now), js(&sid)])
-            .map_err(db_err)?
-            .run()
-            .await
-            .map_err(db_err)?;
+        db_run(
+            &db,
+            "UPDATE sessions SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+            &[ji(now), js(&sid)],
+        )
+        .await?;
     }
     let mut resp = empty_response(204);
     clear_auth_cookies(resp.headers_mut());
@@ -466,19 +452,14 @@ pub(super) struct IdRow {
 pub(super) async fn list_sessions(req: Request, env: &Env) -> ApiResult<Response> {
     let auth = authenticate(&req, env).await?;
     let db = env.d1("DB").map_err(db_err)?;
-    let rows = db
-        .prepare(
-            "SELECT id, device_id, device_name, platform, last_active_at, created_at \
+    let rows = db_all::<SessionItemRow>(
+        &db,
+        "SELECT id, device_id, device_name, platform, last_active_at, created_at \
              FROM sessions WHERE user_id = ?1 AND revoked_at IS NULL AND expires_at > ?2 \
              ORDER BY last_active_at DESC LIMIT 100",
-        )
-        .bind(&[js(&auth.user_id), ji(now())])
-        .map_err(db_err)?
-        .all()
-        .await
-        .map_err(db_err)?
-        .results::<SessionItemRow>()
-        .map_err(db_err)?;
+        &[js(&auth.user_id), ji(now())],
+    )
+    .await?;
     let sessions: Vec<Value> = rows
         .into_iter()
         .map(|r| {
@@ -513,13 +494,12 @@ pub(super) async fn revoke_session(
 ) -> ApiResult<Response> {
     let auth = authenticate(&req, env).await?;
     let db = env.d1("DB").map_err(db_err)?;
-    let row = db
-        .prepare("SELECT id, user_id FROM sessions WHERE id = ?1")
-        .bind(&[js(session_id)])
-        .map_err(db_err)?
-        .first::<OwnedSessionRow>(None)
-        .await
-        .map_err(db_err)?;
+    let row = db_first::<OwnedSessionRow>(
+        &db,
+        "SELECT id, user_id FROM sessions WHERE id = ?1",
+        &[js(session_id)],
+    )
+    .await?;
     let Some(row) = row else {
         return Err(ApiError::not_found("session not found"));
     };
@@ -528,12 +508,12 @@ pub(super) async fn revoke_session(
             "session does not belong to current user",
         ));
     }
-    db.prepare("UPDATE sessions SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL")
-        .bind(&[ji(now()), js(session_id)])
-        .map_err(db_err)?
-        .run()
-        .await
-        .map_err(db_err)?;
+    db_run(
+        &db,
+        "UPDATE sessions SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+        &[ji(now()), js(session_id)],
+    )
+    .await?;
     Ok(empty_response(204))
 }
 

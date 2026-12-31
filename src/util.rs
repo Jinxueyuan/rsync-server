@@ -6,6 +6,15 @@ use worker::*;
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
+/// Structured one-line JSON event log (Workers Logs / `wrangler tail`).
+/// Callers must not include PII (emails, IPs, tokens) in fields.
+pub fn log_event(event: &str, fields: serde_json::Value) {
+    console_log!(
+        "{}",
+        serde_json::json!({ "event": event, "fields": fields }).to_string()
+    );
+}
+
 pub fn now_ms() -> i64 {
     #[cfg(target_arch = "wasm32")]
     {

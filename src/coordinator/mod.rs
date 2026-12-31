@@ -348,6 +348,14 @@ impl DurableObject for SyncCoordinator {
                             vec![sv_s(&b.hash), sv_i(now)],
                         );
                     }
+                    log_event(
+                        "gc_reclaimed",
+                        json!({
+                            "vault_id": vault_id,
+                            "blobs": claimed.len(),
+                            "bytes": claimed.iter().map(|b| b.size_bytes).sum::<i64>(),
+                        }),
+                    );
                     let _ = mark_stats_dirty(&sql, now);
                     let due = schedule_stats_flush(&sql, now);
                     next = Some(next.map(|t| t.min(due)).unwrap_or(due));
