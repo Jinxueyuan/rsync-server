@@ -19,7 +19,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
 
@@ -38,7 +38,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Install worker-build
-        run: cargo install worker-build --locked
+        run: cargo install worker-build --locked --version 0.10.0
 
       - name: Build release worker bundle
         run: worker-build --release
