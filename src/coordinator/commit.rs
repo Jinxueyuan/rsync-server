@@ -276,15 +276,164 @@ fn validate_upsert(m: &CommitMutation) -> ApiResult<UpsertFields<'_>> {
     })
 }
 
+/// Batched preload for one commit: files, active path owners, current
+/// versions, and existing blob hashes are fetched with a handful of IN
+/// queries instead of ~3 queries per mutation. Entries are updated as
+/// mutations apply, so sequential mutations on the same file/path observe
+/// each other's effects exactly as they would via the database.
+struct CommitCache {
+    /// file_id -> (row, deleted) ; None = does not exist.
+    files: HashMap<String, Option<(FileRow, bool)>>,
+    /// path_hash -> owning active file_id.
+    path_owners: HashMap<String, String>,
+    /// version_id -> row, for coalescing checks.
+    versions: HashMap<String, VersionRow>,
+    existing_blobs: HashSet<String>,
+}
+
+impl CommitCache {
+    fn preload(sql: &SqlStorage, body: &CommitRequest) -> ApiResult<Self> {
+        #[derive(Deserialize)]
+        struct FileRowDeleted {
+            file_id: String,
+            encrypted_path: String,
+            path_hash: String,
+            encrypted_meta: String,
+            current_version_id: String,
+            revision: i64,
+            ciphertext_bytes: i64,
+            deleted_at: Option<i64>,
+        }
+        let mut files: HashMap<String, Option<(FileRow, bool)>> = HashMap::new();
+        let file_ids: Vec<String> = {
+            let mut seen = HashSet::new();
+            body.mutations
+                .iter()
+                .map(|m| m.file_id.clone())
+                .filter(|id| seen.insert(id.clone()))
+                .collect()
+        };
+        for id in &file_ids {
+            files.insert(id.clone(), None);
+        }
+        for batch in file_ids.chunks(100) {
+            let placeholders = vec!["?"; batch.len()].join(",");
+            let rows: Vec<FileRowDeleted> = sql_query(
+                sql,
+                &format!(
+                    "SELECT file_id, encrypted_path, path_hash, encrypted_meta, \
+                     current_version_id, revision, ciphertext_bytes, deleted_at \
+                     FROM files WHERE file_id IN ({placeholders})"
+                ),
+                batch.iter().map(|id| sv_s(id)).collect(),
+            )?;
+            for r in rows {
+                let deleted = r.deleted_at.is_some();
+                files.insert(
+                    r.file_id.clone(),
+                    Some((
+                        FileRow {
+                            file_id: r.file_id,
+                            encrypted_path: r.encrypted_path,
+                            path_hash: r.path_hash,
+                            encrypted_meta: r.encrypted_meta,
+                            current_version_id: r.current_version_id,
+                            revision: r.revision,
+                            ciphertext_bytes: r.ciphertext_bytes,
+                        },
+                        deleted,
+                    )),
+                );
+            }
+        }
+
+        let mut path_owners: HashMap<String, String> = HashMap::new();
+        let path_hashes: Vec<String> = {
+            let mut seen = HashSet::new();
+            body.mutations
+                .iter()
+                .filter_map(|m| m.path_hash.clone())
+                .filter(|h| seen.insert(h.clone()))
+                .collect()
+        };
+        #[derive(Deserialize)]
+        struct PathOwnerRow {
+            path_hash: String,
+            file_id: String,
+        }
+        for batch in path_hashes.chunks(100) {
+            let placeholders = vec!["?"; batch.len()].join(",");
+            let rows: Vec<PathOwnerRow> = sql_query(
+                sql,
+                &format!(
+                    "SELECT path_hash, file_id FROM files \
+                     WHERE deleted_at IS NULL AND path_hash IN ({placeholders})"
+                ),
+                batch.iter().map(|h| sv_s(h)).collect(),
+            )?;
+            for r in rows {
+                path_owners.insert(r.path_hash, r.file_id);
+            }
+        }
+
+        let mut versions: HashMap<String, VersionRow> = HashMap::new();
+        let version_ids: Vec<String> = files
+            .values()
+            .filter_map(|entry| entry.as_ref().map(|(f, _)| f.current_version_id.clone()))
+            .collect();
+        for batch in version_ids.chunks(100) {
+            if batch.is_empty() {
+                continue;
+            }
+            let placeholders = vec!["?"; batch.len()].join(",");
+            let rows: Vec<VersionRow> = sql_query(
+                sql,
+                &format!(
+                    "SELECT {VERSION_COLUMNS} FROM file_versions \
+                     WHERE version_id IN ({placeholders})"
+                ),
+                batch.iter().map(|id| sv_s(id)).collect(),
+            )?;
+            for r in rows {
+                versions.insert(r.version_id.clone(), r);
+            }
+        }
+
+        let all_chunks: Vec<String> = {
+            let mut seen = HashSet::new();
+            body.mutations
+                .iter()
+                .filter_map(|m| m.chunks.as_ref())
+                .flatten()
+                .filter(|h| seen.insert((*h).clone()))
+                .cloned()
+                .collect()
+        };
+        let existing_blobs = existing_blob_hashes(sql, &all_chunks)?;
+
+        Ok(Self {
+            files,
+            path_owners,
+            versions,
+            existing_blobs,
+        })
+    }
+
+    fn file(&self, file_id: &str) -> Option<&(FileRow, bool)> {
+        self.files.get(file_id).and_then(|entry| entry.as_ref())
+    }
+}
+
 fn apply_upsert(
     sql: &SqlStorage,
+    cache: &mut CommitCache,
     m: &CommitMutation,
     device_id: &str,
     now: i64,
     current_cursor: i64,
 ) -> ApiResult<(CommitResultItem, i64)> {
     let fields = validate_upsert(m)?;
-    let existing = load_file(sql, &m.file_id)?;
+    let existing = cache.file(&m.file_id).map(|(f, _)| f.clone());
     let current_revision = existing.as_ref().map(|f| f.revision).unwrap_or(0);
     if existing.is_none() && m.base_revision != 0 {
         return Err(ApiError::bad_request("new files must use base_revision 0"));
@@ -298,7 +447,14 @@ fn apply_upsert(
             ));
         }
     }
-    check_path_conflict(sql, fields.path_hash, &m.file_id)?;
+    if let Some(owner) = cache.path_owners.get(fields.path_hash) {
+        if owner != &m.file_id {
+            return Err(ApiError::path_conflict(
+                "path_hash is already used by an active file",
+                json!({ "path_hash": fields.path_hash, "conflicting_file_id": owner }),
+            ));
+        }
+    }
 
     // All referenced chunks must have been uploaded.
     let mut seen = HashSet::new();
@@ -308,10 +464,9 @@ fn apply_upsert(
         .filter(|h| seen.insert((*h).clone()))
         .cloned()
         .collect();
-    let existing_hashes = existing_blob_hashes(sql, &unique)?;
     let missing: Vec<String> = unique
         .into_iter()
-        .filter(|h| !existing_hashes.contains(h))
+        .filter(|h| !cache.existing_blobs.contains(h))
         .collect();
     if !missing.is_empty() {
         return Err(ApiError::missing_blobs(missing));
@@ -327,11 +482,7 @@ fn apply_upsert(
     // Coalesce high-frequency updates from the same device within 5 minutes:
     // drop the superseded version row and release its chunk references.
     if let Some(f) = &existing {
-        if let Some(old) = sql_one::<VersionRow>(
-            sql,
-            &format!("SELECT {VERSION_COLUMNS} FROM file_versions WHERE version_id = ?"),
-            vec![sv_s(&f.current_version_id)],
-        )? {
+        if let Some(old) = cache.versions.get(&f.current_version_id).cloned() {
             if old.is_deleted == 0
                 && old.device_id == device_id
                 && now - old.created_at <= COALESCE_WINDOW_MS
@@ -382,6 +533,48 @@ fn apply_upsert(
         ],
     )?;
     let cursor = version.insert_changelog(sql, "upsert")?;
+    // Keep the preload cache consistent for later mutations in this commit.
+    if let Some((old_file, was_deleted)) = cache.file(&m.file_id).cloned() {
+        if !was_deleted
+            && old_file.path_hash != fields.path_hash
+            && cache.path_owners.get(&old_file.path_hash) == Some(&m.file_id)
+        {
+            cache.path_owners.remove(&old_file.path_hash);
+        }
+    }
+    cache
+        .path_owners
+        .insert(fields.path_hash.to_string(), m.file_id.clone());
+    cache.versions.insert(
+        version_id.clone(),
+        VersionRow {
+            version_id: version_id.clone(),
+            revision: new_revision,
+            encrypted_path: fields.encrypted_path.to_string(),
+            path_hash: fields.path_hash.to_string(),
+            encrypted_meta: fields.encrypted_meta.to_string(),
+            ciphertext_bytes: fields.ciphertext_bytes,
+            chunks_json: chunks_json.clone(),
+            device_id: device_id.to_string(),
+            is_deleted: 0,
+            created_at: now,
+        },
+    );
+    cache.files.insert(
+        m.file_id.clone(),
+        Some((
+            FileRow {
+                file_id: m.file_id.clone(),
+                encrypted_path: fields.encrypted_path.to_string(),
+                path_hash: fields.path_hash.to_string(),
+                encrypted_meta: fields.encrypted_meta.to_string(),
+                current_version_id: version_id.clone(),
+                revision: new_revision,
+                ciphertext_bytes: fields.ciphertext_bytes,
+            },
+            false,
+        )),
+    );
     Ok((
         CommitResultItem {
             file_id: m.file_id.clone(),
@@ -395,12 +588,16 @@ fn apply_upsert(
 
 fn apply_delete(
     sql: &SqlStorage,
+    cache: &mut CommitCache,
     m: &CommitMutation,
     device_id: &str,
     now: i64,
     current_cursor: i64,
 ) -> ApiResult<(CommitResultItem, i64)> {
-    let f = load_file(sql, &m.file_id)?.ok_or_else(|| ApiError::not_found("file not found"))?;
+    let f = cache
+        .file(&m.file_id)
+        .map(|(f, _)| f.clone())
+        .ok_or_else(|| ApiError::not_found("file not found"))?;
     if m.base_revision != f.revision {
         return Err(ApiError::stale_revision(
             f.revision,
@@ -437,6 +634,20 @@ fn apply_delete(
         ],
     )?;
     let cursor = version.insert_changelog(sql, "delete")?;
+    if cache.path_owners.get(&f.path_hash) == Some(&m.file_id) {
+        cache.path_owners.remove(&f.path_hash);
+    }
+    cache.files.insert(
+        m.file_id.clone(),
+        Some((
+            FileRow {
+                current_version_id: version_id.clone(),
+                revision: new_revision,
+                ..f.clone()
+            },
+            true,
+        )),
+    );
     Ok((
         CommitResultItem {
             file_id: m.file_id.clone(),
@@ -457,6 +668,7 @@ pub(super) fn commit_tx(
     cursor_cell: Rc<Cell<i64>>,
 ) -> ApiResult<()> {
     let current_cursor = latest_cursor(sql);
+    let mut cache = CommitCache::preload(sql, body)?;
     for m in &body.mutations {
         if !validate_id(&m.file_id, "fil") {
             return Err(ApiError::bad_request("invalid file_id"));
@@ -465,8 +677,8 @@ pub(super) fn commit_tx(
             return Err(ApiError::bad_request("base_revision must be >= 0"));
         }
         let (result, cursor) = match m.op.as_str() {
-            "upsert" => apply_upsert(sql, m, device_id, now, current_cursor)?,
-            "delete" => apply_delete(sql, m, device_id, now, current_cursor)?,
+            "upsert" => apply_upsert(sql, &mut cache, m, device_id, now, current_cursor)?,
+            "delete" => apply_delete(sql, &mut cache, m, device_id, now, current_cursor)?,
             _ => {
                 return Err(ApiError::bad_request(
                     "mutation op must be upsert or delete",

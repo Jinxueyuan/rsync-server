@@ -232,7 +232,17 @@ pub(super) async fn dashboard_vaults(req: Request, env: &Env) -> ApiResult<Respo
         "quota_bytes": auth.quota_bytes,
         "vaults": vaults
     });
-    Ok(json_response(&payload, 200))
+    // ETag over the exact payload: the dashboard polls every 15s and most
+    // polls see no change.
+    let etag = format!("\"{}\"", sha256_hex(payload.to_string().as_bytes()));
+    if req.headers().get("If-None-Match").ok().flatten().as_deref() == Some(etag.as_str()) {
+        let mut resp = empty_response(304);
+        let _ = resp.headers_mut().set("ETag", &etag);
+        return Ok(resp);
+    }
+    let mut resp = json_response(&payload, 200);
+    let _ = resp.headers_mut().set("ETag", &etag);
+    Ok(resp)
 }
 
 pub(super) fn validate_key_envelope(envelope: &KeyEnvelope) -> ApiResult<()> {

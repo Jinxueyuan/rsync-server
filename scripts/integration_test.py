@@ -135,8 +135,13 @@ def main():
     expect(current_session["id"] == session_id, "current session marked correctly")
 
     # Dashboard + vault creation.
-    status, body, _ = request("GET", "/dashboard/vaults", token=access)
+    status, body, headers = request("GET", "/dashboard/vaults", token=access)
     expect(status == 200 and body["quota_bytes"] == 10737418240, "dashboard empty ok")
+    etag = headers.get("ETag") or headers.get("etag")
+    expect(bool(etag), "dashboard returns ETag")
+    status, body, _ = request("GET", "/dashboard/vaults", token=access,
+                              headers={"If-None-Match": etag})
+    expect(status == 304, "dashboard If-None-Match returns 304")
 
     envelope = {
         "kdf_algorithm": "argon2id",
@@ -287,6 +292,22 @@ def main():
     expect(status == 200 and len(tombstones) == 1 and tombstones[0]["revision"] == 2
            and tombstones[0]["deleted_at"] is not None,
            "delete tombstone survives deleted_only purge in changes feed")
+
+    # Batch commit: sequential mutations in one request must observe each
+    # other (create + update same file, delete + recreate same path).
+    batch_file = "fil_" + ulid()
+    batch_path = sha256_hex(b"docs/batch.md")
+    status, body, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": device_id, "mutations": [
+        {**mutation, "file_id": batch_file, "base_revision": 0, "path_hash": batch_path,
+         "encrypted_path": b64u(b"encrypted-batch-path")},
+        {**mutation, "file_id": batch_file, "base_revision": 1, "path_hash": batch_path,
+         "encrypted_path": b64u(b"encrypted-batch-path")},
+        {"op": "delete", "file_id": batch_file, "base_revision": 2},
+        {**mutation, "file_id": "fil_" + ulid(), "base_revision": 0, "path_hash": batch_path,
+         "encrypted_path": b64u(b"encrypted-batch-path")},
+    ]}, token=access)
+    expect(status == 200 and [r["revision"] for r in body["results"]] == [1, 2, 3, 1],
+           "batch commit mutations observe each other")
 
     # WebSocket realtime protocol test.
     asyncio.run(ws_test(vid, access, refresh, device_id, mutation, path_hash, other_file))

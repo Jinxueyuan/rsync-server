@@ -196,6 +196,22 @@ struct RevokedRow {
 pub struct SyncCoordinator {
     pub(super) state: State,
     pub(super) env: Env,
+    /// Cached vault_id for this DO instance; the kv row remains the durable
+    /// copy for alarm wakeups after eviction.
+    vault_id: RefCell<Option<String>>,
+}
+
+impl SyncCoordinator {
+    fn cached_vault_id(&self, sql: &SqlStorage) -> String {
+        if let Some(id) = self.vault_id.borrow().as_ref() {
+            return id.clone();
+        }
+        let id = kv_get(sql, "vault_id").ok().flatten().unwrap_or_default();
+        if !id.is_empty() {
+            *self.vault_id.borrow_mut() = Some(id.clone());
+        }
+        id
+    }
 }
 
 impl DurableObject for SyncCoordinator {
@@ -211,7 +227,11 @@ impl DurableObject for SyncCoordinator {
                 Err(e) => console_error!("failed to set websocket auto response: {:?}", e),
             }
         }
-        Self { state, env }
+        Self {
+            state,
+            env,
+            vault_id: RefCell::new(None),
+        }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
@@ -225,7 +245,7 @@ impl DurableObject for SyncCoordinator {
         let storage = self.state.storage();
         let sql = storage.sql();
         let now = now_ms();
-        let vault_id = kv_get(&sql, "vault_id")?.unwrap_or_default();
+        let vault_id = self.cached_vault_id(&sql);
         if vault_id.is_empty() {
             return Response::empty();
         }
@@ -460,7 +480,7 @@ impl DurableObject for SyncCoordinator {
         let request_id_json =
             serde_json::to_string(&request_id).unwrap_or_else(|_| "\"\"".to_string());
         let sql = self.state.storage().sql();
-        let vault_id = kv_get(&sql, "vault_id")?.unwrap_or_default();
+        let vault_id = self.cached_vault_id(&sql);
         let mut hello_state = ws
             .deserialize_attachment::<HelloState>()?
             .unwrap_or(HelloState { hello: false });
@@ -555,9 +575,12 @@ impl SyncCoordinator {
         let path = req.path();
         let (vault_id, tail) =
             Self::parse_vault_path(&path).ok_or_else(|| ApiError::not_found("route not found"))?;
-        let sql = self.state.storage().sql();
-        if kv_get(&sql, "vault_id").ok().flatten().as_deref() != Some(vault_id.as_str()) {
-            let _ = kv_set(&sql, "vault_id", &vault_id);
+        if self.vault_id.borrow().as_deref() != Some(vault_id.as_str()) {
+            let sql = self.state.storage().sql();
+            if kv_get(&sql, "vault_id").ok().flatten().as_deref() != Some(vault_id.as_str()) {
+                let _ = kv_set(&sql, "vault_id", &vault_id);
+            }
+            *self.vault_id.borrow_mut() = Some(vault_id.clone());
         }
         let method = req.method().clone();
         let tail_refs: Vec<&str> = tail.iter().map(|s| s.as_str()).collect();

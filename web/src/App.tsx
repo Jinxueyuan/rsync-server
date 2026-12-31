@@ -1,8 +1,12 @@
-import { useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
 import { ApiError, api, DashboardResponse, setSessionRevokedHandler } from './api'
-import { AuthPage } from './pages/AuthPage'
-import { DashboardPage } from './pages/DashboardPage'
-import { SessionsPage } from './pages/SessionsPage'
+const AuthPage = lazy(() => import('./pages/AuthPage').then((m) => ({ default: m.AuthPage })))
+const DashboardPage = lazy(() =>
+  import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage }))
+)
+const SessionsPage = lazy(() =>
+  import('./pages/SessionsPage').then((m) => ({ default: m.SessionsPage }))
+)
 
 function usePath() {
   const [path, setPath] = useState(window.location.pathname)
@@ -62,14 +66,26 @@ export default function App() {
     return <div className="p-8 text-slate-400">正在验证会话…</div>
   }
   if (!authenticated) {
-    return <AuthPage mode={path === '/register' ? 'register' : 'login'} navigate={navigate} onSuccess={() => {
-      setAuthenticated(true)
-      navigate('/dashboard')
-    }} />
+    return (
+      <Suspense fallback={<div className="p-8 text-slate-400">加载中…</div>}>
+        <AuthPage mode={path === '/register' ? 'register' : 'login'} navigate={navigate} onSuccess={() => {
+          setAuthenticated(true)
+          navigate('/dashboard')
+        }} />
+      </Suspense>
+    )
   }
   if (path.startsWith('/settings/sessions')) {
-    return <SessionsPage navigate={navigate} />
+    return (
+      <Suspense fallback={<div className="p-8 text-slate-400">加载中…</div>}>
+        <SessionsPage navigate={navigate} />
+      </Suspense>
+    )
   }
-  return <DashboardPage navigate={navigate} />
+  return (
+    <Suspense fallback={<div className="p-8 text-slate-400">加载中…</div>}>
+      <DashboardPage navigate={navigate} />
+    </Suspense>
+  )
 }
 

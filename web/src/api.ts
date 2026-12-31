@@ -61,7 +61,16 @@ function refreshSession(): Promise<boolean> {
 
 const NO_REFRESH_PATHS = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout']
 
+// ETag cache for GETs (dashboard polling): unchanged payloads come back as
+// 304 with no body and reuse the cached parse.
+const etagCache = new Map<string, { etag: string; body: unknown }>()
+
 export async function api<T>(path: string, init: RequestInit = {}, retry = true): Promise<T> {
+  const isGet = !init.method || init.method === 'GET'
+  const cached = isGet ? etagCache.get(path) : undefined
+  if (cached) {
+    init = { ...init, headers: { ...(init.headers as Record<string, string> | undefined), 'If-None-Match': cached.etag } }
+  }
   let resp = await rawRequest(path, init)
   if (resp.status === 401 && retry && !NO_REFRESH_PATHS.includes(path)) {
     if (await refreshSession()) {
@@ -86,9 +95,13 @@ export async function api<T>(path: string, init: RequestInit = {}, retry = true)
     if (err.code === 'session_revoked') onSessionRevoked?.()
     throw err
   }
+  if (resp.status === 304 && cached) return cached.body as T
   if (resp.status === 204) return undefined as T
   const text = await resp.text()
-  return (text ? JSON.parse(text) : undefined) as T
+  const body = (text ? JSON.parse(text) : undefined) as T
+  const etag = resp.headers.get('ETag')
+  if (isGet && etag) etagCache.set(path, { etag, body })
+  return body
 }
 
 export interface UserDto {
