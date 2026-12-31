@@ -9,6 +9,10 @@ use worker::wasm_bindgen::JsValue;
 
 const DEFAULT_QUOTA_BYTES: i64 = 10 * 1024 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 2_097_193;
+/// Well-formed PBKDF2 hash of a random non-password, used to equalize login
+/// timing for unregistered emails.
+const DUMMY_PASSWORD_HASH: &str =
+    "pbkdf2_sha256$100000$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 fn js(s: &str) -> JsValue {
     JsValue::from_str(s)
@@ -22,11 +26,17 @@ fn now() -> i64 {
     now_ms()
 }
 
+const MAX_JSON_BODY_BYTES: usize = 256 * 1024;
+const MAX_OPTIONAL_BODY_BYTES: usize = 16 * 1024;
+
 async fn parse_body<T: for<'de> Deserialize<'de>>(req: &mut Request) -> ApiResult<T> {
     let text = req
         .text()
         .await
         .map_err(|e| ApiError::bad_request(format!("failed to read body: {e}")))?;
+    if text.len() > MAX_JSON_BODY_BYTES {
+        return Err(ApiError::bad_request("request body too large"));
+    }
     if text.trim().is_empty() {
         return Err(ApiError::bad_request("request body is required"));
     }
@@ -41,6 +51,9 @@ async fn parse_optional_body<T: for<'de> Deserialize<'de> + Default>(
         .text()
         .await
         .map_err(|e| ApiError::bad_request(format!("failed to read body: {e}")))?;
+    if text.len() > MAX_OPTIONAL_BODY_BYTES {
+        return Err(ApiError::bad_request("request body too large"));
+    }
     if text.trim().is_empty() {
         return Ok(T::default());
     }
@@ -50,6 +63,50 @@ async fn parse_optional_body<T: for<'de> Deserialize<'de> + Default>(
 
 fn db_err(e: impl std::fmt::Display) -> ApiError {
     ApiError::internal(format!("database error: {e}"))
+}
+
+fn client_ip(req: &Request) -> String {
+    req.headers()
+        .get("CF-Connecting-IP")
+        .ok()
+        .flatten()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Fixed-window rate limit backed by D1 (migration 0002). The upsert is a
+/// single statement, so concurrent attempts cannot race past the limit.
+async fn check_rate_limit(
+    db: &d1::D1Database,
+    key: &str,
+    limit: i64,
+    window_ms: i64,
+) -> ApiResult<()> {
+    #[derive(Deserialize)]
+    struct CountRow {
+        count: i64,
+    }
+    let now = now();
+    let window_start = now - now.rem_euclid(window_ms);
+    let row = db
+        .prepare(
+            "INSERT INTO auth_rate_limits (key, window_start, count) VALUES (?1, ?2, 1) \
+             ON CONFLICT(key) DO UPDATE SET \
+               count = CASE WHEN window_start = ?2 THEN count + 1 ELSE 1 END, \
+               window_start = ?2 \
+             RETURNING count",
+        )
+        .bind(&[js(key), ji(window_start)])
+        .map_err(db_err)?
+        .first::<CountRow>(None)
+        .await
+        .map_err(db_err)?;
+    let count = row.map(|r| r.count).unwrap_or(1);
+    if count > limit {
+        let retry_after = ((window_start + window_ms - now).max(0) / 1000) as u64 + 1;
+        return Err(ApiError::rate_limited(retry_after));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -84,9 +141,9 @@ async fn register(mut req: Request, env: &Env) -> ApiResult<Response> {
     if !validate_email(&email) {
         return Err(ApiError::bad_request("invalid email"));
     }
-    if body.password.chars().count() < 12 {
+    if body.password.chars().count() < 12 || body.password.len() > 1024 {
         return Err(ApiError::bad_request(
-            "password must be at least 12 characters",
+            "password must be at least 12 characters and at most 1024 bytes",
         ));
     }
     if !validate_id(&body.device_id, "dev") {
@@ -104,6 +161,13 @@ async fn register(mut req: Request, env: &Env) -> ApiResult<Response> {
     verify_turnstile(env, &req, &body.turnstile_token).await?;
 
     let db = env.d1("DB").map_err(db_err)?;
+    check_rate_limit(
+        &db,
+        &format!("register:{}", sha256_hex(client_ip(&req).as_bytes())),
+        20,
+        3_600_000,
+    )
+    .await?;
     let existing = db
         .prepare("SELECT id FROM users WHERE email = ?1")
         .bind(&[js(&email)])
@@ -156,7 +220,12 @@ async fn register(mut req: Request, env: &Env) -> ApiResult<Response> {
         ])
         .map_err(db_err)?,
     ];
-    db.batch(stmts).await.map_err(db_err)?;
+    if let Err(e) = db.batch(stmts).await {
+        if e.to_string().contains("UNIQUE constraint failed") {
+            return Err(ApiError::new(409, "email_conflict", "email already registered"));
+        }
+        return Err(db_err(e));
+    }
 
     let secret = jwt_secret(env)?;
     let claims = Claims {
@@ -215,9 +284,30 @@ async fn login(mut req: Request, env: &Env) -> ApiResult<Response> {
             "platform must be android, windows or web",
         ));
     }
+    if body.password.len() > 1024 {
+        return Err(ApiError::unauthorized("invalid email or password"));
+    }
     verify_turnstile(env, &req, &body.turnstile_token).await?;
 
     let db = env.d1("DB").map_err(db_err)?;
+    let ip = client_ip(&req);
+    check_rate_limit(
+        &db,
+        &format!("login-ip:{}", sha256_hex(ip.as_bytes())),
+        60,
+        600_000,
+    )
+    .await?;
+    check_rate_limit(
+        &db,
+        &format!(
+            "login:{}",
+            sha256_hex(format!("{ip}|{email}").as_bytes())
+        ),
+        20,
+        600_000,
+    )
+    .await?;
     let user = db
         .prepare("SELECT id, email, password_hash, quota_bytes FROM users WHERE email = ?1")
         .bind(&[js(&email)])
@@ -226,6 +316,9 @@ async fn login(mut req: Request, env: &Env) -> ApiResult<Response> {
         .await
         .map_err(db_err)?;
     let Some(user) = user else {
+        // Run the same PBKDF2 work as a real account so response timing
+        // does not reveal whether the email is registered.
+        let _ = verify_password(&body.password, DUMMY_PASSWORD_HASH).await;
         return Err(ApiError::unauthorized("invalid email or password"));
     };
     if !verify_password(&body.password, &user.password_hash).await {
@@ -360,20 +453,43 @@ async fn refresh(mut req: Request, env: &Env) -> ApiResult<Response> {
 
     let new_refresh = new_refresh_token();
     let new_hash = refresh_token_hash(&new_refresh);
-    let stmts = vec![
-        db.prepare(
-            "INSERT OR REPLACE INTO refresh_token_history (token_hash, session_id, rotated_at) \
-             VALUES (?1, ?2, ?3)",
+    // Compare-and-swap on the old hash: two concurrent refreshes of the same
+    // token must not both succeed (the loser would later look like a replay
+    // and get the whole session revoked).
+    let cas = db
+        .prepare(
+            "UPDATE sessions SET refresh_token_hash = ?1, last_active_at = ?2 \
+             WHERE id = ?3 AND refresh_token_hash = ?4 AND revoked_at IS NULL AND expires_at > ?2",
         )
-        .bind(&[js(&token_hash), js(&session.id), ji(now)])
-        .map_err(db_err)?,
-        db.prepare(
-            "UPDATE sessions SET refresh_token_hash = ?1, last_active_at = ?2 WHERE id = ?3",
-        )
-        .bind(&[js(&new_hash), ji(now), js(&session.id)])
-        .map_err(db_err)?,
-    ];
-    db.batch(stmts).await.map_err(db_err)?;
+        .bind(&[js(&new_hash), ji(now), js(&session.id), js(&token_hash)])
+        .map_err(db_err)?
+        .run()
+        .await
+        .map_err(db_err)?;
+    let changed = cas
+        .meta()
+        .ok()
+        .flatten()
+        .and_then(|m| m.changes)
+        .unwrap_or(0);
+    if changed == 0 {
+        // This request read the session before rotation, so it is a
+        // concurrent duplicate refresh, not a later replay: do not revoke.
+        // (A replay arriving after rotation finds no session by hash and
+        // takes the revocation path above.)
+        return Err(ApiError::conflict(
+            "refresh token was already rotated; retry with the newest token",
+        ));
+    }
+    db.prepare(
+        "INSERT OR REPLACE INTO refresh_token_history (token_hash, session_id, rotated_at) \
+         VALUES (?1, ?2, ?3)",
+    )
+    .bind(&[js(&token_hash), js(&session.id), ji(now)])
+    .map_err(db_err)?
+    .run()
+    .await
+    .map_err(db_err)?;
 
     let secret = jwt_secret(env)?;
     let claims = Claims {
@@ -687,19 +803,29 @@ fn validate_key_envelope(envelope: &KeyEnvelope) -> ApiResult<()> {
     if salt.len() != 32 {
         return Err(ApiError::bad_request("kdf_salt must decode to 32 bytes"));
     }
+    // Bound KDF parameters so a malicious/buggy device cannot store values
+    // that OOM or hang every other device at unlock time. The protocol's
+    // fixed parameters are m_kib=65536, t=3, p=1.
     let params = &envelope.kdf_params;
-    if params.m_kib <= 0 || params.t <= 0 || params.p <= 0 {
+    if !(8192..=1_048_576).contains(&params.m_kib)
+        || !(1..=10).contains(&params.t)
+        || !(1..=8).contains(&params.p)
+    {
         return Err(ApiError::bad_request("invalid kdf_params"));
     }
-    if !is_valid_b64u(&envelope.wrapped_vault_key) {
-        return Err(ApiError::bad_request("invalid wrapped_vault_key"));
+    // 32-byte VaultKey sealed with XChaCha20-Poly1305 = 48 bytes ciphertext.
+    let wrapped = b64u_decode(&envelope.wrapped_vault_key)?;
+    if wrapped.len() != 48 {
+        return Err(ApiError::bad_request(
+            "wrapped_vault_key must decode to 48 bytes",
+        ));
     }
     let nonce = b64u_decode(&envelope.wrap_nonce)?;
     if nonce.len() != 24 {
         return Err(ApiError::bad_request("wrap_nonce must decode to 24 bytes"));
     }
-    if envelope.key_version < 1 {
-        return Err(ApiError::bad_request("key_version must be >= 1"));
+    if !(1..=1000).contains(&envelope.key_version) {
+        return Err(ApiError::bad_request("key_version must be between 1 and 1000"));
     }
     Ok(())
 }
@@ -800,7 +926,13 @@ async fn create_vault(mut req: Request, env: &Env) -> ApiResult<Response> {
     .map_err(db_err)?
     .run()
     .await
-    .map_err(db_err)?;
+    .map_err(|e| {
+        if e.to_string().contains("UNIQUE constraint failed") {
+            ApiError::new(409, "name_conflict", "vault name already exists")
+        } else {
+            db_err(e)
+        }
+    })?;
 
     let row = VaultRow {
         id: vault_id,
@@ -876,7 +1008,13 @@ async fn patch_vault(mut req: Request, env: &Env, vault_id: &str) -> ApiResult<R
     .map_err(db_err)?
     .run()
     .await
-    .map_err(db_err)?;
+    .map_err(|e| {
+        if e.to_string().contains("UNIQUE constraint failed") {
+            ApiError::new(409, "name_conflict", "vault name already exists")
+        } else {
+            db_err(e)
+        }
+    })?;
     let mut updated = current;
     updated.name = name;
     updated.retention_days = retention;
@@ -1036,6 +1174,15 @@ async fn upload_blob(
             "ciphertext chunk exceeds maximum size",
         ));
     }
+    // The URL hash is the content address: never store bytes that do not
+    // hash to it, and never let an existing (possibly poisoned) object
+    // short-circuit a correct upload.
+    if sha256_hex(&bytes) != hash {
+        return Err(ApiError::bad_request(
+            "blob content does not match its sha256 hash",
+        ));
+    }
+    let size_bytes = bytes.len() as i64;
     let bucket = env
         .bucket("BLOBS")
         .map_err(|e| ApiError::internal(format!("R2 binding error: {e}")))?;
@@ -1047,6 +1194,7 @@ async fn upload_blob(
         .map_err(|e| ApiError::internal(e.to_string()))?
     {
         let size = existing.size() as i64;
+        if size == size_bytes {
         let resp = do_internal_json(
             env,
             vault_id,
@@ -1063,40 +1211,98 @@ async fn upload_blob(
             &json!({ "hash": hash, "size_bytes": size }),
             200,
         ));
+        }
+        // Existing object has the wrong size for this hash: fall through
+        // and overwrite it with the verified bytes.
     }
 
-    // Enforce account wide quota before writing to R2.
+    // Enforce account-wide quota atomically before writing to R2. The
+    // reservation bridges the DO stats-flush delay: vaults.used_bytes alone
+    // is stale for seconds, which concurrent uploads could overshoot.
+    // Reservations expire after 120s, by which time the flush (5s debounce)
+    // has folded the blob into used_bytes.
     let db = env.d1("DB").map_err(db_err)?;
-    let used_row = db
-        .prepare("SELECT COALESCE(SUM(used_bytes), 0) AS used FROM vaults WHERE user_id = ?1 AND deleted_at IS NULL")
-        .bind(&[js(&auth.user_id)])
+    let reservation_id = new_id("res");
+    let now = now();
+    let _ = db
+        .prepare("DELETE FROM quota_reservations WHERE user_id = ?1 AND expires_at <= ?2")
+        .bind(&[js(&auth.user_id), ji(now)])
         .map_err(db_err)?
-        .first::<UsedRow>(None)
+        .run()
+        .await;
+    let reserved = db
+        .prepare(
+            "INSERT INTO quota_reservations (id, user_id, vault_id, hash, bytes, expires_at, created_at) \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 \
+             WHERE (SELECT COALESCE(SUM(used_bytes), 0) FROM vaults \
+                    WHERE user_id = ?2 AND deleted_at IS NULL) \
+                 + (SELECT COALESCE(SUM(bytes), 0) FROM quota_reservations \
+                    WHERE user_id = ?2 AND expires_at > ?7) \
+                 + ?5 <= ?8",
+        )
+        .bind(&[
+            js(&reservation_id),
+            js(&auth.user_id),
+            js(vault_id),
+            js(hash),
+            ji(size_bytes),
+            ji(now + 120_000),
+            ji(now),
+            ji(auth.quota_bytes),
+        ])
+        .map_err(db_err)?
+        .run()
         .await
         .map_err(db_err)?;
-    let used = used_row.map(|r| r.used).unwrap_or(0);
-    if used + bytes.len() as i64 > auth.quota_bytes {
-        return Err(ApiError::quota_exceeded(auth.quota_bytes, used));
+    let reserved_ok = reserved
+        .meta()
+        .ok()
+        .flatten()
+        .and_then(|m| m.changes)
+        .unwrap_or(0)
+        > 0;
+    if !reserved_ok {
+        let used_row = db
+            .prepare("SELECT COALESCE(SUM(used_bytes), 0) AS used FROM vaults WHERE user_id = ?1 AND deleted_at IS NULL")
+            .bind(&[js(&auth.user_id)])
+            .map_err(db_err)?
+            .first::<UsedRow>(None)
+            .await
+            .map_err(db_err)?;
+        return Err(ApiError::quota_exceeded(
+            auth.quota_bytes,
+            used_row.map(|r| r.used).unwrap_or(0),
+        ));
     }
 
     let mut http_meta = HttpMetadata::default();
     http_meta.content_type = Some("application/octet-stream".to_string());
-    bucket
-        .put(&key, bytes.clone())
+    if let Err(e) = bucket
+        .put(&key, bytes)
         .http_metadata(http_meta)
         .execute()
         .await
-        .map_err(|e| ApiError::internal(format!("R2 put failed: {e}")))?;
+    {
+        let _ = db
+            .prepare("DELETE FROM quota_reservations WHERE id = ?1")
+            .bind(&[js(&reservation_id)])
+            .map_err(db_err)?
+            .run()
+            .await;
+        return Err(ApiError::internal(format!("R2 put failed: {e}")));
+    }
 
     let mut reg_resp = do_internal_json(
         env,
         vault_id,
         Method::Post,
         &format!("/blobs/{}/register", hash),
-        Some(&json!({ "size_bytes": bytes.len() as i64 })),
+        Some(&json!({ "size_bytes": size_bytes })),
     )
     .await?;
     if reg_resp.status_code() >= 400 {
+        // Keep the reservation until it expires so repeated register
+        // failures cannot accumulate uncounted R2 objects for free.
         return Ok(reg_resp);
     }
     let reg_body = reg_resp
@@ -1108,7 +1314,7 @@ async fn upload_blob(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     Ok(json_response(
-        &json!({ "hash": hash, "size_bytes": bytes.len() as i64 }),
+        &json!({ "hash": hash, "size_bytes": size_bytes }),
         if existed { 200 } else { 201 },
     ))
 }

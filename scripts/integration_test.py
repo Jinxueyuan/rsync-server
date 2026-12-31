@@ -109,6 +109,25 @@ def main():
     status, body, _ = request("POST", "/auth/refresh", {"refresh_token": refresh2_new})
     expect(status == 401 and body["error"]["code"] == "session_revoked", "revoked session cannot refresh")
 
+    # Concurrent refresh of the same token: exactly one wins, the loser gets
+    # a conflict (not a replay revocation), and the winner's token still works.
+    status, body, _ = request("POST", "/auth/login", {**reg, "device_name": "Race Device"})
+    expect(status == 200, "login for concurrent refresh test")
+    race_refresh = body["refresh_token"]
+    import threading
+    race_results = []
+    def race():
+        race_results.append(request("POST", "/auth/refresh", {"refresh_token": race_refresh}))
+    threads = [threading.Thread(target=race) for _ in range(2)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    statuses = sorted(r[0] for r in race_results)
+    expect(statuses[0] == 200 and statuses[1] in (401, 409),
+           f"concurrent refresh has exactly one winner: {statuses}")
+    winner = next(r[1] for r in race_results if r[0] == 200)
+    status, body, _ = request("POST", "/auth/refresh", {"refresh_token": winner["refresh_token"]})
+    expect(status == 200, "winner refresh token still works after race")
+
     # Sessions list / revoke.
     status, body, _ = request("GET", "/auth/sessions", token=access)
     expect(status == 200 and len(body["sessions"]) >= 1, "sessions listed")
@@ -131,6 +150,12 @@ def main():
     expect(status == 201 and vault["id"].startswith("vlt_"), "vault created")
     vid = vault["id"]
 
+    status, body, _ = request("POST", "/vaults", {"name": "Test Vault", "key_envelope": envelope}, token=access)
+    expect(status == 409 and body["error"]["code"] == "name_conflict", "duplicate vault name rejected 409")
+    bad_envelope = {**envelope, "kdf_params": {"m_kib": 10**12, "t": 3, "p": 1}}
+    status, body, _ = request("POST", "/vaults", {"name": "Bad KDF", "key_envelope": bad_envelope}, token=access)
+    expect(status == 400, "oversized argon2 params rejected")
+
     status, body, _ = request("GET", f"/vaults/{vid}/key-envelope", token=access)
     expect(status == 200 and body["key_envelope"]["kdf_salt"] == envelope["kdf_salt"], "key envelope retrieved")
 
@@ -151,6 +176,12 @@ def main():
     expect(status == 200, "duplicate blob upload idempotent 200")
     status, body, _ = request("POST", f"/vaults/{vid}/blobs/missing", {"hashes": [blob_hash]}, token=access)
     expect(status == 200 and body["missing"] == [], "blob no longer missing")
+    wrong_hash = sha256_hex(b"some other content")
+    status, body, _ = request("PUT", f"/vaults/{vid}/blobs/{wrong_hash}", token=access, raw=blob)
+    expect(status == 400, "blob content/hash mismatch rejected")
+    status, body, _ = request("POST", f"/vaults/{vid}/blobs/missing", {"hashes": [wrong_hash]}, token=access)
+    expect(status == 200 and body["missing"] == [wrong_hash], "mismatched blob was not stored")
+
     status, downloaded, headers = request("GET", f"/vaults/{vid}/blobs/{blob_hash}", token=access)
     expect(status == 200 and downloaded == blob and "immutable" in headers.get("Cache-Control", ""), "blob downloaded with cache header")
 

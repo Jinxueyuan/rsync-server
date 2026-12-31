@@ -30,21 +30,44 @@ async function rawRequest(path: string, init: RequestInit = {}): Promise<Respons
   })
 }
 
+// Single-flight refresh: concurrent 401s must share one /auth/refresh call.
+// Refresh tokens rotate, so parallel refreshes with the same cookie would
+// look like token replay and revoke the session.
+let refreshInFlight: Promise<boolean> | null = null
+
+function refreshSession(): Promise<boolean> {
+  if (!refreshInFlight) {
+    refreshInFlight = (async () => {
+      try {
+        const refreshed = await rawRequest('/auth/refresh', { method: 'POST', body: '{}' })
+        if (refreshed.ok) return true
+        let err: ApiErrorBody | null = null
+        try {
+          err = await refreshed.json()
+        } catch {
+          // ignore
+        }
+        if (err?.error.code === 'session_revoked') onSessionRevoked?.()
+        return false
+      } catch {
+        return false
+      } finally {
+        refreshInFlight = null
+      }
+    })()
+  }
+  return refreshInFlight
+}
+
+const NO_REFRESH_PATHS = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout']
+
 export async function api<T>(path: string, init: RequestInit = {}, retry = true): Promise<T> {
   let resp = await rawRequest(path, init)
-  if (resp.status === 401 && retry && !path.startsWith('/auth/')) {
-    const refreshed = await rawRequest('/auth/refresh', { method: 'POST', body: '{}' })
-    if (refreshed.ok) {
+  if (resp.status === 401 && retry && !NO_REFRESH_PATHS.includes(path)) {
+    if (await refreshSession()) {
       resp = await rawRequest(path, init)
     } else {
-      let err: ApiErrorBody | null = null
-      try {
-        err = await refreshed.json()
-      } catch {
-        // ignore
-      }
-      if (err?.error.code === 'session_revoked') onSessionRevoked?.()
-      throw new ApiError(401, err?.error.code ?? 'session_revoked', err?.error.message ?? '会话已失效')
+      throw new ApiError(401, 'session_revoked', '会话已失效')
     }
   }
   if (!resp.ok) {

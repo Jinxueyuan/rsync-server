@@ -535,7 +535,8 @@ impl SyncCoordinator {
     }
 
     async fn handle_commit(&self, mut req: Request, vault_id: &str) -> ApiResult<Response> {
-        let body: CommitRequest = parse_json_body(&mut req).await?;
+        // 50 mutations x up to 65536 chunk hashes needs a larger cap.
+        let body: CommitRequest = parse_json_body_limited(&mut req, 16 * 1024 * 1024).await?;
         if !validate_id(&body.device_id, "dev") {
             return Err(ApiError::bad_request("device_id must be dev_<ULID>"));
         }
@@ -1543,10 +1544,20 @@ impl SyncCoordinator {
 }
 
 async fn parse_json_body<T: for<'de> Deserialize<'de>>(req: &mut Request) -> ApiResult<T> {
+    parse_json_body_limited(req, 64 * 1024).await
+}
+
+async fn parse_json_body_limited<T: for<'de> Deserialize<'de>>(
+    req: &mut Request,
+    max_bytes: usize,
+) -> ApiResult<T> {
     let text = req
         .text()
         .await
         .map_err(|e| ApiError::bad_request(format!("failed to read body: {e}")))?;
+    if text.len() > max_bytes {
+        return Err(ApiError::bad_request("request body too large"));
+    }
     if text.trim().is_empty() {
         return Err(ApiError::bad_request("request body is required"));
     }
@@ -1632,6 +1643,19 @@ fn commit_tx(
                     .ok_or_else(|| ApiError::bad_request("ciphertext_bytes is required"))?;
                 if ciphertext_bytes < 0 {
                     return Err(ApiError::bad_request("ciphertext_bytes must be >= 0"));
+                }
+                // Input bounds: metadata and chunk lists are stored in DO
+                // SQLite and are not counted against the blob quota.
+                if chunks.len() > 65_536 {
+                    return Err(ApiError::bad_request("too many chunks in one mutation"));
+                }
+                if encrypted_path.len() > 8192 || encrypted_meta.len() > 65_536 {
+                    return Err(ApiError::bad_request("encrypted metadata too large"));
+                }
+                if ciphertext_bytes > chunks.len() as i64 * DEFAULT_CHUNK_LIMIT as i64 {
+                    return Err(ApiError::bad_request(
+                        "ciphertext_bytes exceeds chunk capacity",
+                    ));
                 }
                 validate_b64u_field(encrypted_path, "encrypted_path")?;
                 validate_b64u_field(encrypted_meta, "encrypted_meta")?;
