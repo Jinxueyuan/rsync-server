@@ -89,11 +89,11 @@ flowchart LR
 ```jsonc
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "sync-server",
+  "name": "rsync-server",
   "main": "build/worker/shim.mjs",
   "compatibility_date": "2026-04-14",
   "build": {
-    "command": "cargo install -q worker-build && worker-build --release"
+    "command": "cargo install -q worker-build --locked --version 0.10.0 && worker-build --release"
   },
   "assets": {
     "directory": "./public",
@@ -275,7 +275,7 @@ CREATE TABLE vault_meta (
   - Refresh Token：32 字节 CSPRNG 随机数，SHA-256 哈希后存 D1，有效期 **30 天**，每次刷新强制轮换并作废旧令牌。
   - Web 端使用 `HttpOnly; Secure; SameSite=Lax` Cookie 传输并校验 `Origin` 头；KMP 终端使用 `Authorization: Bearer <access_token>` 请求头。
 - **防刷校验**：注册与登录接口强制校验 **Cloudflare Turnstile** Token。
-- **大文件流式透传**：密文块上传与下载直接使用 `ReadableStream` 在 HTTP 与 R2 之间流式转发，不在 Wasm 内存中缓存完整分块，满足 Workers 128 MB 内存上限与 100 MB 单请求体上限。
+- **分块传输**：单块上限约 2 MiB。上传时 Worker 全量缓冲单块并校验 `sha256(bytes) == hash` 与格式版本字节后写入 R2（内存占用以单块为界）；下载使用 `ReadableStream` 从 R2 流式转发。
 
 ---
 
@@ -314,7 +314,7 @@ CREATE TABLE vault_meta (
 
 ## 6. Web 看板设计（Workers Static Assets）
 
-Web 端使用 **Vite 6 + React 19 + TypeScript + Tailwind CSS** 构建，产物置于 `server/public` 由 Workers Static Assets 同域托管，全程零 E2EE 口令接触：
+Web 端使用 **Vite 6 + React 19 + TypeScript + Tailwind CSS** 构建，产物置于 `public` 由 Workers Static Assets 同域托管，全程零 E2EE 口令接触：
 
 1. **注册与登录页（`/register`、`/login`）**：邮箱 + 登录密码 + Cloudflare Turnstile，通过后种下 `HttpOnly` Cookie。
 2. **分 Vault 容量看板页（`/dashboard`）**：
@@ -397,7 +397,7 @@ realtime-sync/
 │       ├── dashboard/                       # D1 看板汇总、Vault 密钥信封与会话管理
 │       ├── blobs/                           # R2 密文块流式上传与下载代理
 │       └── coordinator/                     # SQLite DO: 游标同步 / WS 休眠 / 版本历史 / 两阶段 GC
-├── web/                                     # Vite 6 + React 19 + TS 看板（产物输出至 server/public）
+├── web/                                     # Vite 6 + React 19 + TS 看板（产物输出至 public）
 └── client/                                  # KMP + Compose Multiplatform 工程
     ├── shared/                              # commonMain: libsodium E2EE / 三方状态机 / Ktor / Room KMP
     └── composeApp/                          # androidMain / desktopMain UI 与 expect/actual 桥接

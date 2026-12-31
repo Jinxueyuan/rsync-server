@@ -75,9 +75,11 @@ wrangler deploy
 
 The worker serves the built dashboard from `public/` with SPA fallback for `/register`, `/login`, `/dashboard`, `/settings/sessions`; `/api/*` always runs the worker first.
 
+By default the worker is reachable at its `*.workers.dev` URL, so self-hosters without a custom domain can deploy zero-config. If you bind a custom domain and put WAF or rate-limit rules on it, add `"workers_dev": false` to `wrangler.jsonc` and redeploy so the default URL cannot bypass those rules. GitHub release builds read the Turnstile site key from the `TURNSTILE_SITE_KEY` repository variable (Settings → Secrets and variables → Actions → Variables) and fail if it is unset.
+
 ## Security and protocol implementation notes
 
-- **Zero-knowledge E2EE**: the server stores only base64url AEAD ciphertexts, blind path hashes, and wrapped Vault keys. It validates encodings, ID prefixes, hash formats, and KDF parameters but never sees plaintext or the E2EE passphrase.
+- **Zero-knowledge E2EE (content and paths)**: the server stores only base64url AEAD ciphertexts, blind path hashes, and wrapped Vault keys; it never sees plaintext or the E2EE passphrase. It does see operational metadata: account email, vault names, device names/platforms, file/version counts, ciphertext sizes, and sync activity timing.
 - **Auth tokens**: HS256 access tokens (900s) stored in `Authorization: Bearer` for terminals or `HttpOnly; Secure; SameSite=Lax` cookies for the web dashboard; 32-byte refresh tokens stored as SHA-256 hashes in D1. Rotated token hashes are retained so replay revokes the whole session.
 - **Commit protocol**: optimistic locking on `base_revision`, active `path_hash` uniqueness, 409 `missing_blobs` validation, Append-Only `file_versions`, 5-minute same-device write coalescing, monotonic changelog cursor, and WebSocket `cursor_advanced` broadcast to other devices.
 - **Durable Object coordinator**: one SQLite-backed DO per vault (`id_from_name(vaultId)`), WebSocket Hibernation with exact-byte edge auto-response for the 30s heartbeat, 840s re-authentication check, 5s debounced stats writeback to D1, and detached-alarm GC.

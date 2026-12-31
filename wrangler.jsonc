@@ -40,6 +40,15 @@
       "new_sqlite_classes": ["SyncCoordinator"]
     }
   ],
+  // Structured event logs (gc_reclaimed, quota_exceeded, ...) are retained
+  // in Workers Logs. The default *.workers.dev URL stays enabled so
+  // self-hosters without a custom domain can deploy zero-config; if you
+  // bind a custom domain with WAF/rate-limit rules, add
+  // "workers_dev": false so the default URL cannot bypass them.
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "head_sampling_rate": 1 }
+  },
   "vars": {
     "SYNC_TOKEN_TTL_SECONDS": "120",
     "SOCKET_AUTH_SECONDS": "900",

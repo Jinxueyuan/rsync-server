@@ -128,6 +128,7 @@ export function AuthPage({
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               type="email"
+              autoComplete="email"
               required
             />
           </div>
@@ -138,6 +139,7 @@ export function AuthPage({
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               type="password"
+              autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
               required
             />
           </div>
