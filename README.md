@@ -85,3 +85,7 @@ By default the worker is reachable at its `*.workers.dev` URL, so self-hosters w
 - **Durable Object coordinator**: one SQLite-backed DO per vault (`id_from_name(vaultId)`), WebSocket Hibernation with exact-byte edge auto-response for the 30s heartbeat, 840s re-authentication check, 5s debounced stats writeback to D1, and detached-alarm GC.
 - **Two-phase cleanup**: purge deletes metadata/references synchronously (`202 Accepted`, `gc_scheduled`), then `alarm()` batch-deletes up to 100 R2 objects per run after the 120s orphan grace period and with active download leases respected. Automatic retention pruning runs at most hourly from `alarm()` using each vault's `retention_days` / `max_versions`.
 - **Dashboard**: one D1 `SELECT` for `/dashboard/vaults`, zero `R2.list()` calls, zero DO wakeups; capacity bar warns at 80% and alerts at 95%.
+
+## License
+
+[AGPL-3.0](LICENSE)
