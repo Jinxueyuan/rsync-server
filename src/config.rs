@@ -6,6 +6,12 @@
 pub const ACCESS_TTL_SECONDS: i64 = 900;
 /// Refresh token / session lifetime (30 days).
 pub const REFRESH_TTL_SECONDS: i64 = 30 * 24 * 3600;
+/// A rotated-out refresh token presented within this window is treated as a
+/// concurrent duplicate refresh (409, no revocation) rather than a replay:
+/// the duplicate may only start processing after the winner rotated, in
+/// which case it is indistinguishable from an immediate replay. Replays
+/// after the window still revoke the session.
+pub const REFRESH_REPLAY_GRACE_MS: i64 = 3_000;
 /// PBKDF2-HMAC-SHA256 iterations for password hashing. Stored hashes carry
 /// their own iteration count, so raising this only affects new hashes.
 pub const PBKDF2_ITERATIONS: u32 = 100_000;

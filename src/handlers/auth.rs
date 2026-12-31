@@ -298,13 +298,20 @@ pub(super) async fn refresh(mut req: Request, env: &Env) -> ApiResult<Response> 
     let Some(session) = session else {
         // Detect replay of an already rotated refresh token.
         let hist = db
-            .prepare("SELECT session_id FROM refresh_token_history WHERE token_hash = ?1")
+            .prepare(
+                "SELECT session_id, rotated_at FROM refresh_token_history WHERE token_hash = ?1",
+            )
             .bind(&[js(&token_hash)])
             .map_err(db_err)?
             .first::<HistoryRow>(None)
             .await
             .map_err(db_err)?;
         if let Some(h) = hist {
+            if now - h.rotated_at <= REFRESH_REPLAY_GRACE_MS {
+                return Err(ApiError::conflict(
+                    "refresh token was already rotated; retry with the newest token",
+                ));
+            }
             db.prepare("UPDATE sessions SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL")
                 .bind(&[ji(now), js(&h.session_id)])
                 .map_err(db_err)?
@@ -386,6 +393,7 @@ pub(super) async fn refresh(mut req: Request, env: &Env) -> ApiResult<Response> 
 #[derive(Debug, Deserialize)]
 pub(super) struct HistoryRow {
     session_id: String,
+    rotated_at: i64,
 }
 
 pub(super) async fn logout(mut req: Request, env: &Env) -> ApiResult<Response> {

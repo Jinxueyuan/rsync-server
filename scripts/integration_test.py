@@ -104,6 +104,9 @@ def main():
     expect(status == 200 and body["refresh_token"] != refresh2, "refresh rotates refresh token")
     refresh2_new = body["refresh_token"]
     access2 = body["access_token"]
+    # Wait out the concurrent-duplicate grace window: a rotated token
+    # presented immediately is a 409 duplicate, after the window a replay.
+    time.sleep(3.5)
     status, body, _ = request("POST", "/auth/refresh", {"refresh_token": refresh2})
     expect(status == 401 and body["error"]["code"] == "session_revoked", "replayed refresh token revokes session")
     status, body, _ = request("POST", "/auth/refresh", {"refresh_token": refresh2_new})
@@ -429,6 +432,7 @@ def web_cookie_test():
     expect(new_refresh_cookie is not None, "web refresh sets new refresh cookie")
     new_refresh_value = new_refresh_cookie.split(";")[0].split("=", 1)[1]
 
+    time.sleep(3.5)  # outlast the concurrent-duplicate grace window
     status, body, _ = call("POST", "/auth/refresh", {}, {
         "Cookie": f"refresh_token={refresh_value}",
         "Origin": "http://127.0.0.1:8787",
