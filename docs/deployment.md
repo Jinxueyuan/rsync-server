@@ -1,0 +1,134 @@
+# Deployment guide
+
+Self-hosting rsync-server on your own Cloudflare account. Everything runs
+on Workers + D1 + R2 + Durable Objects; there is no server to maintain.
+
+## Prerequisites
+
+- A Cloudflare account (Workers Paid plan recommended: Durable Objects
+  with SQLite storage and R2 are used; check current plan limits).
+- Node.js 22+ and Wrangler 4 (`npm install -g wrangler@4` or `npx wrangler`).
+- Rust with the `wasm32-unknown-unknown` target and `worker-build` 0.10.0
+  (only needed to build from source; release zips ship a prebuilt worker).
+- `wrangler login` completed.
+
+## 1. Create the Cloudflare resources
+
+```bash
+wrangler d1 create sync-db
+# copy the printed database_id into wrangler.jsonc (d1_databases[0].database_id)
+wrangler r2 bucket create sync-blobs
+wrangler d1 migrations apply sync-db --remote
+```
+
+## 2. Create a Turnstile widget
+
+In the Cloudflare dashboard → Turnstile → Add widget. Add every hostname
+the service will be reached on (your `*.workers.dev` subdomain and/or your
+custom domain). You get two keys:
+
+- **Site key** (public): rendered in the dashboard and native clients.
+- **Secret key** (private): used by the worker to verify tokens.
+
+## 3. Configure secrets and vars
+
+```bash
+wrangler secret put JWT_SECRET        # random string, at least 32 chars
+wrangler secret put TURNSTILE_SECRET  # Turnstile secret key
+```
+
+In `wrangler.jsonc` `vars`, set `TURNSTILE_SITE_KEY` to the site key so
+native clients can fetch it from `GET /api/v1/config` at runtime.
+
+> Secrets must never be placed in `wrangler.jsonc` `vars`: a same-named var
+> overrides the production secret on deploy. The worker fails closed when
+> `JWT_SECRET` is missing/short or `TURNSTILE_SECRET` is unset.
+
+Optional email verification / password reset (Resend): without it,
+registration works immediately and no mail is sent. To enable:
+
+```bash
+wrangler secret put RESEND_API_KEY
+# and set EMAIL_FROM in wrangler.jsonc vars, e.g. "rsync <noreply@example.com>"
+# (the domain must be verified in Resend)
+```
+
+With email enabled, registration returns `verification_required` and the
+account must click the emailed link before logging in.
+
+## 4. Build and deploy
+
+From source:
+
+```bash
+cd web && npm ci && VITE_TURNSTILE_SITE_KEY=<site key> npm run build && cd ..
+wrangler deploy
+```
+
+The dashboard is built into `public/` and served as Workers Static Assets
+with SPA fallback; `/api/*` always runs the worker first. Building the
+dashboard without `VITE_TURNSTILE_SITE_KEY` produces a login page that
+shows an explicit configuration error in production — always set it.
+
+## 5. Domain
+
+By default the worker is reachable at
+`https://rsync-server.<your-subdomain>.workers.dev`, so no custom domain
+is required. If you bind a custom domain (Workers → your worker →
+Settings → Domains & Routes) and put WAF or rate-limit rules on it, add
+`"workers_dev": false` to `wrangler.jsonc` and redeploy so the default
+URL cannot bypass those rules. Remember to add the custom hostname to
+the Turnstile widget.
+
+## Configuration reference
+
+| Name | Kind | Required | Meaning |
+| --- | --- | --- | --- |
+| `JWT_SECRET` | secret | yes | HS256 signing key, ≥32 chars. Rotating it invalidates all access/sync tokens (sessions survive via refresh). |
+| `TURNSTILE_SECRET` | secret | yes | Turnstile secret key. |
+| `TURNSTILE_SITE_KEY` | var | recommended | Public site key served by `GET /api/v1/config`. |
+| `RESEND_API_KEY` | secret | optional | Enables email verification + password reset (with `EMAIL_FROM`). |
+| `EMAIL_FROM` | var | optional | Sender for verification/reset mail. |
+| `SYNC_TOKEN_TTL_SECONDS` | var | no (120) | WebSocket sync-token lifetime, clamped 30..3600. |
+| `SOCKET_AUTH_SECONDS` | var | no (900) | WebSocket re-authentication interval, clamped 60..86400. |
+| `DEFAULT_RETENTION_DAYS` | var | no (30) | Default deleted-file retention for new vaults. |
+| `DEFAULT_MAX_VERSIONS_PER_FILE` | var | no (30) | Default version cap for new vaults. |
+| `ALLOW_DEV_BYPASS` | `.dev.vars` only | never in production | Accepts any non-empty Turnstile token locally. |
+
+Structured event logs (GC, quota, rate limits, refresh replay) are
+retained in Workers Logs via the `observability` block in
+`wrangler.jsonc`.
+
+## Upgrading
+
+```bash
+git pull
+wrangler d1 migrations apply sync-db --remote   # apply any new migrations first
+cd web && npm ci && VITE_TURNSTILE_SITE_KEY=<site key> npm run build && cd ..
+wrangler deploy
+```
+
+Always apply migrations before deploying code that expects them.
+Migration `0002` adds a partial unique index on active vault names; if
+duplicate active names exist it will fail — rename duplicates first.
+
+## GitHub releases
+
+Release builds inject the dashboard site key from the
+`TURNSTILE_SITE_KEY` repository variable (Settings → Secrets and
+variables → Actions → Variables) and fail if it is unset, so a release
+can never ship a dashboard without Turnstile. Each release publishes a
+zip plus a `.sha256` checksum file; verify before deploying.
+
+## Troubleshooting
+
+- **Login page says Turnstile is not configured**: the dashboard was
+  built without `VITE_TURNSTILE_SITE_KEY`; rebuild with it.
+- **Register/login returns 500**: check `JWT_SECRET` (≥32 chars) and
+  `TURNSTILE_SECRET` are set as secrets, not vars.
+- **Turnstile verification always fails**: the hostname is not listed
+  on the widget, or site/secret keys come from different widgets.
+- **Clients cannot render Turnstile**: set the `TURNSTILE_SITE_KEY`
+  var and check `GET /api/v1/config` returns it.
+- **Verification emails never arrive**: `RESEND_API_KEY`/`EMAIL_FROM`
+  unset, or the sender domain is not verified in Resend.
