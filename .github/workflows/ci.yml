@@ -17,10 +17,10 @@ jobs:
     name: Build, typecheck, integration test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
@@ -41,13 +41,13 @@ jobs:
           fi
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown
           components: rustfmt, clippy
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Format, clippy, unit tests
         run: |
@@ -58,7 +58,7 @@ jobs:
       - name: Install worker-build and wrangler
         run: |
           cargo install worker-build --locked --version 0.10.0
-          npm install -g wrangler@4
+          npm install -g wrangler@4.177.0
 
       - name: Build worker and run integration tests
         run: |
@@ -67,5 +67,5 @@ jobs:
           wrangler d1 migrations apply sync-db --local
           wrangler dev --port 8787 --ip 127.0.0.1 > /tmp/wrangler.log 2>&1 &
           for i in $(seq 1 60); do curl -sf -o /dev/null http://127.0.0.1:8787/ && break; sleep 2; done
-          pip install websockets
+          pip install websockets==17.4
           python scripts/integration_test.py
