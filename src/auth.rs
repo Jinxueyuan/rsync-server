@@ -212,7 +212,7 @@ pub struct AuthContext {
     pub via_cookie: bool,
 }
 
-fn check_origin(req: &Request) -> ApiResult<()> {
+pub(crate) fn check_origin(req: &Request) -> ApiResult<()> {
     let origin = req
         .headers()
         .get("Origin")

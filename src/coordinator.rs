@@ -209,29 +209,14 @@ fn recompute_stats(sql: &SqlStorage, now: i64, mark_dirty: bool) -> Result<Vault
         "SELECT COALESCE(SUM(CASE WHEN ref_count = 0 AND orphaned_at IS NOT NULL THEN size_bytes ELSE 0 END), 0) AS v FROM blobs",
         vec![],
     )?;
-    let blob_sizes: Vec<BlobSizeRow> =
-        sql_query(sql, "SELECT hash, size_bytes FROM blobs", vec![])?;
-    let size_map: HashMap<String, i64> =
-        blob_sizes.into_iter().map(|b| (b.hash, b.size_bytes)).collect();
-    let current_rows: Vec<ChunksRow> = sql_query(
+    let current_bytes = scalar_i64(
         sql,
-        "SELECT v.chunks_json AS chunks_json FROM files f \
-         JOIN file_versions v ON v.version_id = f.current_version_id \
-         WHERE f.deleted_at IS NULL",
+        "SELECT COALESCE(SUM(size_bytes), 0) AS v FROM blobs WHERE hash IN (\
+         SELECT DISTINCT je.value FROM files f \
+         JOIN file_versions v ON v.version_id = f.current_version_id, \
+         json_each(v.chunks_json) je WHERE f.deleted_at IS NULL)",
         vec![],
     )?;
-    let mut current_hashes: HashSet<String> = HashSet::new();
-    for row in current_rows {
-        for h in parse_chunks(&row.chunks_json) {
-            current_hashes.insert(h);
-        }
-    }
-    let mut current_bytes = 0i64;
-    for h in &current_hashes {
-        if let Some(sz) = size_map.get(h) {
-            current_bytes += *sz;
-        }
-    }
     let history_bytes = (used_bytes - current_bytes - reclaiming_bytes).max(0);
     let file_count = scalar_i64(
         sql,
@@ -268,8 +253,41 @@ fn recompute_stats(sql: &SqlStorage, now: i64, mark_dirty: bool) -> Result<Vault
     })
 }
 
+/// Mark stats stale without recomputing them. The full recompute runs once
+/// in alarm() right before the D1 flush, so a burst of N commits/registers
+/// costs one scan instead of N.
+fn mark_stats_dirty(sql: &SqlStorage, now: i64) -> Result<()> {
+    sql_exec(
+        sql,
+        "INSERT OR IGNORE INTO vault_meta (id, used_bytes, current_bytes, history_bytes, \
+         reclaiming_bytes, file_count, version_count, stats_dirty, last_synced_at) \
+         VALUES (1, 0, 0, 0, 0, 0, 0, 0, NULL)",
+        vec![],
+    )?;
+    sql_exec(
+        sql,
+        "UPDATE vault_meta SET stats_dirty = 1, last_synced_at = ? WHERE id = 1",
+        vec![sv_i(now)],
+    )?;
+    Ok(())
+}
+
 fn schedule_stats_flush(sql: &SqlStorage, now: i64) -> i64 {
-    let due = now + 5000;
+    // 5s debounce, but never starve the flush for more than 30s under
+    // continuous writes (quota checks read the flushed stats).
+    let first_dirty = kv_get(sql, "stats_first_dirty")
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&t| t <= now && now - t < 3_600_000);
+    let first = match first_dirty {
+        Some(t) => t,
+        None => {
+            let _ = kv_set(sql, "stats_first_dirty", &now.to_string());
+            now
+        }
+    };
+    let due = (now + 5000).min(first + 30_000).max(now);
     let _ = kv_set(sql, "stats_due", &due.to_string());
     due
 }
@@ -393,6 +411,9 @@ impl SyncCoordinator {
                 hash TEXT NOT NULL,\
                 expires_at INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS idx_leases_hash ON download_leases(hash)",
+            "CREATE INDEX IF NOT EXISTS idx_leases_hash_expires ON download_leases(hash, expires_at)",
+            "CREATE INDEX IF NOT EXISTS idx_leases_expires ON download_leases(expires_at)",
+            "CREATE INDEX IF NOT EXISTS idx_files_deleted ON files(deleted_at DESC) WHERE deleted_at IS NOT NULL",
             "CREATE TABLE IF NOT EXISTS vault_meta (\
                 id INTEGER PRIMARY KEY CHECK (id = 1),\
                 used_bytes INTEGER NOT NULL DEFAULT 0,\
@@ -774,61 +795,59 @@ impl SyncCoordinator {
             return Err(ApiError::bad_request("limit must be between 1 and 100"));
         }
         let sql = self.state.storage().sql();
-        let files = if let Some(before) = before_deleted_at {
-            sql_query::<FileRow>(
+        // One query: last content version per deleted file via a correlated
+        // subquery on the (file_id, revision) index, instead of N+1 lookups.
+        #[derive(Deserialize)]
+        struct DeletedRow {
+            file_id: String,
+            revision: i64,
+            deleted_at: Option<i64>,
+            last_version_id: Option<String>,
+            last_encrypted_path: Option<String>,
+            last_encrypted_meta: Option<String>,
+            last_ciphertext_bytes: Option<i64>,
+            current_version_id: String,
+            encrypted_path: String,
+            encrypted_meta: String,
+            ciphertext_bytes: i64,
+        }
+        let base = "SELECT f.file_id AS file_id, f.revision AS revision, f.deleted_at AS deleted_at, \
+             f.current_version_id AS current_version_id, f.encrypted_path AS encrypted_path, \
+             f.encrypted_meta AS encrypted_meta, f.ciphertext_bytes AS ciphertext_bytes, \
+             v.version_id AS last_version_id, v.encrypted_path AS last_encrypted_path, \
+             v.encrypted_meta AS last_encrypted_meta, v.ciphertext_bytes AS last_ciphertext_bytes \
+             FROM files f LEFT JOIN file_versions v ON v.version_id = (\
+               SELECT version_id FROM file_versions \
+               WHERE file_id = f.file_id AND is_deleted = 0 ORDER BY revision DESC LIMIT 1) \
+             WHERE f.deleted_at IS NOT NULL";
+        let rows = if let Some(before) = before_deleted_at {
+            sql_query::<DeletedRow>(
                 &sql,
-                "SELECT file_id, encrypted_path, path_hash, encrypted_meta, current_version_id, \
-                 revision, ciphertext_bytes, deleted_at, updated_at FROM files \
-                 WHERE deleted_at IS NOT NULL AND deleted_at < ? \
-                 ORDER BY deleted_at DESC LIMIT ?",
+                &format!("{base} AND f.deleted_at < ? ORDER BY f.deleted_at DESC LIMIT ?"),
                 vec![sv_i(before), sv_i(limit + 1)],
             )
         } else {
-            sql_query::<FileRow>(
+            sql_query::<DeletedRow>(
                 &sql,
-                "SELECT file_id, encrypted_path, path_hash, encrypted_meta, current_version_id, \
-                 revision, ciphertext_bytes, deleted_at, updated_at FROM files \
-                 WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT ?",
+                &format!("{base} ORDER BY f.deleted_at DESC LIMIT ?"),
                 vec![sv_i(limit + 1)],
             )
         }
         .map_err(|e| ApiError::internal(e.to_string()))?;
-        let has_more = files.len() as i64 > limit;
-        let mut items = Vec::new();
-        for f in files.into_iter().take(limit as usize) {
-            let last = sql_one::<VersionRow>(
-                &sql,
-                "SELECT version_id, file_id, revision, encrypted_path, path_hash, encrypted_meta, \
-                 ciphertext_bytes, chunks_json, device_id, is_deleted, created_at \
-                 FROM file_versions WHERE file_id = ? AND is_deleted = 0 \
-                 ORDER BY revision DESC LIMIT 1",
-                vec![sv_s(&f.file_id)],
-            )
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-            let (last_version_id, enc_path, enc_meta, bytes) = match last {
-                Some(v) => (
-                    v.version_id,
-                    v.encrypted_path,
-                    v.encrypted_meta,
-                    v.ciphertext_bytes,
-                ),
-                None => (
-                    f.current_version_id.clone(),
-                    f.encrypted_path.clone(),
-                    f.encrypted_meta.clone(),
-                    f.ciphertext_bytes,
-                ),
-            };
-            items.push(DeletedItem {
-                file_id: f.file_id,
-                last_content_version_id: last_version_id,
-                current_revision: f.revision,
-                encrypted_path: enc_path,
-                encrypted_meta: enc_meta,
-                ciphertext_bytes: bytes,
-                deleted_at: f.deleted_at.unwrap_or(0),
-            });
-        }
+        let has_more = rows.len() as i64 > limit;
+        let items = rows
+            .into_iter()
+            .take(limit as usize)
+            .map(|r| DeletedItem {
+                file_id: r.file_id,
+                last_content_version_id: r.last_version_id.unwrap_or(r.current_version_id),
+                current_revision: r.revision,
+                encrypted_path: r.last_encrypted_path.unwrap_or(r.encrypted_path),
+                encrypted_meta: r.last_encrypted_meta.unwrap_or(r.encrypted_meta),
+                ciphertext_bytes: r.last_ciphertext_bytes.unwrap_or(r.ciphertext_bytes),
+                deleted_at: r.deleted_at.unwrap_or(0),
+            })
+            .collect();
         let payload = DeletedResponse { has_more, items };
         Ok(json_response(
             &serde_json::to_value(&payload).map_err(|e| ApiError::internal(e.to_string()))?,
@@ -1006,23 +1025,18 @@ impl SyncCoordinator {
             }
         }
         let sql = self.state.storage().sql();
-        let mut missing = Vec::new();
         let mut seen = HashSet::new();
-        for h in body.hashes {
-            if !seen.insert(h.clone()) {
-                continue;
-            }
-            let exists = sql_one::<ExistsRow>(
-                &sql,
-                "SELECT 1 AS x FROM blobs WHERE hash = ? AND deleting_at IS NULL",
-                vec![sv_s(&h)],
-            )
-            .map_err(|e| ApiError::internal(e.to_string()))?
-            .is_some();
-            if !exists {
-                missing.push(h);
-            }
-        }
+        let unique: Vec<String> = body
+            .hashes
+            .into_iter()
+            .filter(|h| seen.insert(h.clone()))
+            .collect();
+        let existing = existing_blob_hashes(&sql, &unique)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let missing: Vec<String> = unique
+            .into_iter()
+            .filter(|h| !existing.contains(h))
+            .collect();
         Ok(json_response(&json!({ "missing": missing }), 200))
     }
 
@@ -1073,7 +1087,7 @@ impl SyncCoordinator {
             vec![sv_s(hash), sv_i(body.size_bytes), sv_i(now), sv_i(now)],
         )
         .map_err(|e| ApiError::internal(e.to_string()))?;
-        recompute_stats(&sql, now, true).map_err(|e| ApiError::internal(e.to_string()))?;
+        mark_stats_dirty(&sql, now).map_err(|e| ApiError::internal(e.to_string()))?;
         let due = schedule_stats_flush(&sql, now);
         ensure_alarm_at(&self.state, due).await;
         Ok(json_response(
@@ -1132,7 +1146,7 @@ impl SyncCoordinator {
             sql_exec(&sql, "DELETE FROM file_versions", vec![])?;
             sql_exec(&sql, "DELETE FROM changelog", vec![])?;
             sql_exec(&sql, "DELETE FROM download_leases", vec![])?;
-            recompute_stats(&sql, now, true)?;
+            mark_stats_dirty(&sql, now)?;
             Ok(())
         });
         done.map_err(|e| ApiError::internal(e.to_string()))?;
@@ -1157,7 +1171,6 @@ impl SyncCoordinator {
         if now - last < 3_600_000 {
             return Ok(false);
         }
-        kv_set(sql, "last_retention_check", &now.to_string())?;
         let db = self.env.d1("DB")?;
         #[derive(Deserialize)]
         struct PolicyRow {
@@ -1172,32 +1185,20 @@ impl SyncCoordinator {
         let Some(policy) = policy else {
             return Ok(false);
         };
+        kv_set(sql, "last_retention_check", &now.to_string())?;
         let cutoff = now - policy.retention_days * 86_400_000;
-        #[derive(Deserialize)]
-        struct FileRef {
-            file_id: String,
-            current_version_id: String,
-        }
-        let files = sql_query::<FileRef>(sql, "SELECT file_id, current_version_id FROM files", vec![])?;
-        let mut selected: Vec<VersionRow> = Vec::new();
-        for f in files {
-            let versions = sql_query::<VersionRow>(
-                sql,
-                "SELECT version_id, file_id, revision, encrypted_path, path_hash, encrypted_meta,                  ciphertext_bytes, chunks_json, device_id, is_deleted, created_at                  FROM file_versions WHERE file_id = ? ORDER BY revision DESC",
-                vec![sv_s(&f.file_id)],
-            )?;
-            let history: Vec<VersionRow> = versions
-                .into_iter()
-                .filter(|v| v.version_id != f.current_version_id)
-                .collect();
-            for (index, v) in history.into_iter().enumerate() {
-                let too_old = v.created_at < cutoff;
-                let beyond_keep = index >= policy.max_versions.max(1) as usize;
-                if too_old || beyond_keep {
-                    selected.push(v);
-                }
-            }
-        }
+        // One query for every file's prunable history: rank non-current
+        // versions per file, select those too old or beyond the keep count.
+        let selected: Vec<VersionRow> = sql_query(
+            sql,
+            "SELECT version_id, file_id, revision, encrypted_path, path_hash, encrypted_meta, \
+             ciphertext_bytes, chunks_json, device_id, is_deleted, created_at FROM (\
+               SELECT v.*, ROW_NUMBER() OVER (PARTITION BY v.file_id ORDER BY v.revision DESC) AS rn \
+               FROM file_versions v JOIN files f ON f.file_id = v.file_id \
+               WHERE v.version_id != f.current_version_id) \
+             WHERE created_at < ? OR rn > ?",
+            vec![sv_i(cutoff), sv_i(policy.max_versions.max(1))],
+        )?;
         if selected.is_empty() {
             return Ok(false);
         }
@@ -1252,15 +1253,26 @@ impl DurableObject for SyncCoordinator {
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
             if now >= due {
+                let _ = recompute_stats(&sql, now, false);
                 if let Err(e) = flush_stats_to_d1(&self.env, &vault_id, &sql).await {
                     console_error!("stats flush failed: {e}");
                     next = Some(now + 2000);
                 } else {
-                    sql_exec(
-                        &sql,
-                        "UPDATE vault_meta SET stats_dirty = 0 WHERE id = 1",
-                        vec![],
-                    )?;
+                    // Writes that landed during the flush pushed stats_due
+                    // forward; only clear dirty if nothing newer is pending.
+                    let current_due = kv_get(&sql, "stats_due")?
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    if current_due > due {
+                        next = Some(next.map(|t| t.min(current_due)).unwrap_or(current_due));
+                    } else {
+                        sql_exec(
+                            &sql,
+                            "UPDATE vault_meta SET stats_dirty = 0 WHERE id = 1",
+                            vec![],
+                        )?;
+                        let _ = kv_set(&sql, "stats_first_dirty", "0");
+                    }
                 }
             } else {
                 next = Some(next.map(|t| t.min(due)).unwrap_or(due));
@@ -1327,7 +1339,7 @@ impl DurableObject for SyncCoordinator {
                             vec![sv_s(&b.hash), sv_i(now)],
                         );
                     }
-                    let _ = recompute_stats(&sql, now, true);
+                    let _ = mark_stats_dirty(&sql, now);
                     let due = schedule_stats_flush(&sql, now);
                     next = Some(next.map(|t| t.min(due)).unwrap_or(due));
                 }
@@ -1345,21 +1357,71 @@ impl DurableObject for SyncCoordinator {
                 }
             }
         }
-        let remaining_orphans = scalar_i64(
-            &sql,
-            "SELECT COUNT(*) AS v FROM blobs WHERE ref_count = 0",
-            vec![],
-        )?;
-        if remaining_orphans > 0 {
-            let retry = now + 2000;
+        // Wake when the next orphan actually becomes eligible (grace expiry
+        // or lease expiry), not on a 2s busy poll. A full GC batch means
+        // more are already eligible, so retry promptly.
+        if claimed.len() as i64 >= GC_BATCH_LIMIT {
+            let retry = now + 1000;
             next = Some(next.map(|t| t.min(retry)).unwrap_or(retry));
+        } else {
+            let earliest_orphan = scalar_i64(
+                &sql,
+                "SELECT COALESCE(MIN(orphaned_at), 0) AS v FROM blobs \
+                 WHERE ref_count = 0 AND orphaned_at IS NOT NULL AND deleting_at IS NULL",
+                vec![],
+            )?;
+            if earliest_orphan > 0 {
+                let mut wake = earliest_orphan + ORPHAN_GRACE_MS;
+                if wake <= now {
+                    // Eligible by age but blocked, presumably by a lease.
+                    let lease_expiry = scalar_i64(
+                        &sql,
+                        "SELECT COALESCE(MIN(expires_at), 0) AS v FROM download_leases WHERE expires_at > ?",
+                        vec![sv_i(now)],
+                    )?;
+                    wake = if lease_expiry > now { lease_expiry } else { now + 2000 };
+                }
+                next = Some(next.map(|t| t.min(wake)).unwrap_or(wake));
+            }
+            // Stale claims from an evicted alarm also need a wakeup.
+            let earliest_claim = scalar_i64(
+                &sql,
+                "SELECT COALESCE(MIN(deleting_at), 0) AS v FROM blobs WHERE deleting_at IS NOT NULL",
+                vec![],
+            )?;
+            if earliest_claim > 0 {
+                let wake = (earliest_claim + GC_CLAIM_STALE_MS).max(now + 1000);
+                next = Some(next.map(|t| t.min(wake)).unwrap_or(wake));
+            }
         }
 
         // 4. Automatic retention pruning (at most once per hour).
-        let pruned = self.auto_prune_if_due(&vault_id, &sql, &storage, now).await;
-        if let Ok(true) = pruned {
-            let due = schedule_stats_flush(&sql, now);
-            next = Some(next.map(|t| t.min(due)).unwrap_or(due));
+        match self.auto_prune_if_due(&vault_id, &sql, &storage, now).await {
+            Ok(true) => {
+                let due = schedule_stats_flush(&sql, now);
+                next = Some(next.map(|t| t.min(due)).unwrap_or(due));
+            }
+            Ok(false) => {}
+            Err(e) => {
+                console_error!("retention prune failed: {e}");
+                let retry = now + 300_000;
+                next = Some(next.map(|t| t.min(retry)).unwrap_or(retry));
+            }
+        }
+        // Keep an hourly wakeup while prunable history exists so retention
+        // also runs for idle vaults.
+        let has_history = scalar_i64(
+            &sql,
+            "SELECT EXISTS(SELECT 1 FROM file_versions v JOIN files f ON f.file_id = v.file_id \
+             WHERE v.version_id != f.current_version_id) AS v",
+            vec![],
+        )?;
+        if has_history != 0 {
+            let last = kv_get(&sql, "last_retention_check")?
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            let wake = (last + 3_600_000).max(now + 60_000);
+            next = Some(next.map(|t| t.min(wake)).unwrap_or(wake));
         }
 
         match next {
@@ -1499,7 +1561,9 @@ impl SyncCoordinator {
         let (vault_id, tail) =
             Self::parse_vault_path(&path).ok_or_else(|| ApiError::not_found("route not found"))?;
         let sql = self.state.storage().sql();
-        let _ = kv_set(&sql, "vault_id", &vault_id);
+        if kv_get(&sql, "vault_id").ok().flatten().as_deref() != Some(vault_id.as_str()) {
+            let _ = kv_set(&sql, "vault_id", &vault_id);
+        }
         let method = req.method().clone();
         let tail_refs: Vec<&str> = tail.iter().map(|s| s.as_str()).collect();
 
@@ -1565,6 +1629,28 @@ async fn parse_json_body_limited<T: for<'de> Deserialize<'de>>(
         .map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}")))
 }
 
+/// Which of `hashes` exist as live (non-GC-claimed) blobs, in batched IN
+/// queries instead of one query per hash.
+fn existing_blob_hashes(sql: &SqlStorage, hashes: &[String]) -> Result<HashSet<String>> {
+    #[derive(Deserialize)]
+    struct HashRow {
+        hash: String,
+    }
+    let mut found = HashSet::new();
+    for batch in hashes.chunks(100) {
+        let placeholders = vec!["?"; batch.len()].join(",");
+        let rows: Vec<HashRow> = sql_query(
+            sql,
+            &format!(
+                "SELECT hash FROM blobs WHERE deleting_at IS NULL AND hash IN ({placeholders})"
+            ),
+            batch.iter().map(|h| sv_s(h)).collect(),
+        )?;
+        found.extend(rows.into_iter().map(|r| r.hash));
+    }
+    Ok(found)
+}
+
 fn parse_query(req: &Request) -> HashMap<String, String> {
     let mut map = HashMap::new();
     if let Ok(url) = req.url() {
@@ -1579,25 +1665,59 @@ fn parse_query(req: &Request) -> HashMap<String, String> {
 // Commit transaction
 // ---------------------------------------------------------------------------
 
-fn release_chunks(sql: &SqlStorage, chunks: &[String], now: i64) -> Result<()> {
+fn chunk_counts(chunks: &[String]) -> HashMap<&str, i64> {
+    let mut counts: HashMap<&str, i64> = HashMap::new();
     for h in chunks {
-        sql_exec(
-            sql,
-            "UPDATE blobs SET orphaned_at = CASE WHEN ref_count <= 1 THEN ? ELSE orphaned_at END, \
-             ref_count = CASE WHEN ref_count <= 1 THEN 0 ELSE ref_count - 1 END WHERE hash = ?",
-            vec![sv_i(now), sv_s(h)],
-        )?;
+        *counts.entry(h.as_str()).or_insert(0) += 1;
+    }
+    counts
+}
+
+fn release_chunks(sql: &SqlStorage, chunks: &[String], now: i64) -> Result<()> {
+    // Group by duplicate count so each group is a few batched UPDATEs
+    // instead of one statement per chunk.
+    let mut by_count: HashMap<i64, Vec<&str>> = HashMap::new();
+    for (h, c) in chunk_counts(chunks) {
+        by_count.entry(c).or_default().push(h);
+    }
+    for (count, hashes) in by_count {
+        for batch in hashes.chunks(100) {
+            let placeholders = vec!["?"; batch.len()].join(",");
+            let mut binds = vec![sv_i(count), sv_i(now), sv_i(count), sv_i(count)];
+            binds.extend(batch.iter().map(|h| sv_s(h)));
+            sql_exec(
+                sql,
+                &format!(
+                    "UPDATE blobs SET orphaned_at = CASE WHEN ref_count <= ? THEN ? ELSE orphaned_at END, \
+                     ref_count = CASE WHEN ref_count <= ? THEN 0 ELSE ref_count - ? END \
+                     WHERE hash IN ({placeholders})"
+                ),
+                binds,
+            )?;
+        }
     }
     Ok(())
 }
 
 fn acquire_chunks(sql: &SqlStorage, chunks: &[String]) -> Result<()> {
-    for h in chunks {
-        sql_exec(
-            sql,
-            "UPDATE blobs SET ref_count = ref_count + 1, orphaned_at = NULL WHERE hash = ? AND deleting_at IS NULL",
-            vec![sv_s(h)],
-        )?;
+    let mut by_count: HashMap<i64, Vec<&str>> = HashMap::new();
+    for (h, c) in chunk_counts(chunks) {
+        by_count.entry(c).or_default().push(h);
+    }
+    for (count, hashes) in by_count {
+        for batch in hashes.chunks(100) {
+            let placeholders = vec!["?"; batch.len()].join(",");
+            let mut binds = vec![sv_i(count)];
+            binds.extend(batch.iter().map(|h| sv_s(h)));
+            sql_exec(
+                sql,
+                &format!(
+                    "UPDATE blobs SET ref_count = ref_count + ?, orphaned_at = NULL \
+                     WHERE deleting_at IS NULL AND hash IN ({placeholders})"
+                ),
+                binds,
+            )?;
+        }
     }
     Ok(())
 }
@@ -1709,23 +1829,17 @@ fn commit_tx(
                 }
 
                 // All referenced chunks must have been uploaded.
-                let mut missing = Vec::new();
                 let mut seen = HashSet::new();
-                for h in &chunks {
-                    if !seen.insert(h.clone()) {
-                        continue;
-                    }
-                    let exists = sql_one::<ExistsRow>(
-                        sql,
-                        "SELECT 1 AS x FROM blobs WHERE hash = ? AND deleting_at IS NULL",
-                        vec![sv_s(h)],
-                    )
-                    .map_err(map_sql)?
-                    .is_some();
-                    if !exists {
-                        missing.push(h.clone());
-                    }
-                }
+                let unique: Vec<String> = chunks
+                    .iter()
+                    .filter(|h| seen.insert((*h).clone()))
+                    .cloned()
+                    .collect();
+                let existing_hashes = existing_blob_hashes(sql, &unique).map_err(map_sql)?;
+                let missing: Vec<String> = unique
+                    .into_iter()
+                    .filter(|h| !existing_hashes.contains(h))
+                    .collect();
                 if !missing.is_empty() {
                     return Err(ApiError::missing_blobs(missing));
                 }
@@ -1922,7 +2036,7 @@ fn commit_tx(
         }
     }
 
-    recompute_stats(sql, now, true).map_err(map_sql)?;
+    mark_stats_dirty(sql, now).map_err(map_sql)?;
     let _ = schedule_stats_flush(sql, now);
     Ok(())
 }
@@ -2045,7 +2159,7 @@ fn restore_tx(
     )
     .map_err(map_sql)?;
     let cursor = scalar_i64(sql, "SELECT last_insert_rowid() AS v", vec![]).map_err(map_sql)?;
-    recompute_stats(sql, now, true).map_err(map_sql)?;
+    mark_stats_dirty(sql, now).map_err(map_sql)?;
     let _ = schedule_stats_flush(sql, now);
     Ok(RestoreResponse {
         file_id: file_id.to_string(),
@@ -2268,6 +2382,6 @@ fn purge_apply(
             vec![sv_s(file_id)],
         )?;
     }
-    recompute_stats(sql, now, true)?;
+    mark_stats_dirty(sql, now)?;
     Ok(())
 }

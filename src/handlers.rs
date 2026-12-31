@@ -595,7 +595,7 @@ async fn list_sessions(req: Request, env: &Env) -> ApiResult<Response> {
         .prepare(
             "SELECT id, device_id, device_name, platform, last_active_at, created_at \
              FROM sessions WHERE user_id = ?1 AND revoked_at IS NULL AND expires_at > ?2 \
-             ORDER BY last_active_at DESC",
+             ORDER BY last_active_at DESC LIMIT 100",
         )
         .bind(&[js(&auth.user_id), ji(now())])
         .map_err(db_err)?
@@ -726,50 +726,152 @@ impl VaultRow {
     }
 }
 
-async fn load_vault_row(env: &Env, vault_id: &str) -> ApiResult<VaultRow> {
+/// Authenticate and load the vault in a single D1 query (sessions + users +
+/// vaults JOIN) instead of two serial round trips on every vault request.
+async fn authenticate_vault(
+    req: &Request,
+    env: &Env,
+    vault_id: &str,
+) -> ApiResult<(AuthContext, VaultRow)> {
+    let (token_opt, via_cookie) = extract_access_token(req);
+    let token = token_opt.ok_or_else(|| ApiError::unauthorized("missing access token"))?;
+    if via_cookie && req.method() != Method::Get && req.method() != Method::Head {
+        check_origin(req)?;
+    }
+    let claims = verify_jwt(&token, &jwt_secret(env)?, "access")
+        .map_err(|e| ApiError::unauthorized(e.to_string()))?;
+    #[derive(Deserialize)]
+    struct Row {
+        session_id: String,
+        user_id: String,
+        device_id: String,
+        platform: String,
+        revoked_at: Option<i64>,
+        session_expires_at: i64,
+        quota_bytes: i64,
+        v_id: Option<String>,
+        v_user_id: Option<String>,
+        v_name: Option<String>,
+        v_kdf_algorithm: Option<String>,
+        v_kdf_salt: Option<String>,
+        v_kdf_params_json: Option<String>,
+        v_wrapped_vault_key: Option<String>,
+        v_wrap_nonce: Option<String>,
+        v_key_version: Option<i64>,
+        v_used_bytes: Option<i64>,
+        v_current_bytes: Option<i64>,
+        v_history_bytes: Option<i64>,
+        v_reclaiming_bytes: Option<i64>,
+        v_file_count: Option<i64>,
+        v_version_count: Option<i64>,
+        v_retention_days: Option<i64>,
+        v_max_versions: Option<i64>,
+        v_last_synced_at: Option<i64>,
+        v_deleted_at: Option<i64>,
+        v_created_at: Option<i64>,
+    }
     let db = env.d1("DB").map_err(db_err)?;
     let row = db
         .prepare(
-            "SELECT id, user_id, name, kdf_algorithm, kdf_salt, kdf_params_json, wrapped_vault_key, \
-             wrap_nonce, key_version, used_bytes, current_bytes, history_bytes, reclaiming_bytes, \
-             file_count, version_count, retention_days, max_versions, last_synced_at, deleted_at, created_at \
-             FROM vaults WHERE id = ?1",
+            "SELECT s.id AS session_id, s.user_id AS user_id, s.device_id AS device_id, \
+             s.platform AS platform, s.revoked_at AS revoked_at, \
+             s.expires_at AS session_expires_at, u.quota_bytes AS quota_bytes, \
+             v.id AS v_id, v.user_id AS v_user_id, v.name AS v_name, \
+             v.kdf_algorithm AS v_kdf_algorithm, v.kdf_salt AS v_kdf_salt, \
+             v.kdf_params_json AS v_kdf_params_json, \
+             v.wrapped_vault_key AS v_wrapped_vault_key, v.wrap_nonce AS v_wrap_nonce, \
+             v.key_version AS v_key_version, v.used_bytes AS v_used_bytes, \
+             v.current_bytes AS v_current_bytes, v.history_bytes AS v_history_bytes, \
+             v.reclaiming_bytes AS v_reclaiming_bytes, v.file_count AS v_file_count, \
+             v.version_count AS v_version_count, v.retention_days AS v_retention_days, \
+             v.max_versions AS v_max_versions, v.last_synced_at AS v_last_synced_at, \
+             v.deleted_at AS v_deleted_at, v.created_at AS v_created_at \
+             FROM sessions s JOIN users u ON u.id = s.user_id \
+             LEFT JOIN vaults v ON v.id = ?2 \
+             WHERE s.id = ?1",
         )
-        .bind(&[js(vault_id)])
+        .bind(&[js(&claims.sid), js(vault_id)])
         .map_err(db_err)?
-        .first::<VaultRow>(None)
+        .first::<Row>(None)
         .await
         .map_err(db_err)?;
-    row.ok_or_else(|| ApiError::not_found("vault not found"))
-}
-
-async fn require_vault(env: &Env, vault_id: &str, user_id: &str) -> ApiResult<VaultRow> {
-    let row = load_vault_row(env, vault_id).await?;
-    if row.deleted_at.is_some() {
+    let Some(row) = row else {
+        return Err(ApiError::session_revoked("session not found"));
+    };
+    if row.revoked_at.is_some() || row.session_expires_at <= now() || row.user_id != claims.sub {
+        return Err(ApiError::session_revoked("session revoked"));
+    }
+    if row.v_id.is_none() || row.v_deleted_at.is_some() {
         return Err(ApiError::not_found("vault not found"));
     }
-    if row.user_id != user_id {
+    if row.v_user_id.as_deref() != Some(row.user_id.as_str()) {
         return Err(ApiError::forbidden("no permission for this vault"));
     }
-    Ok(row)
+    let auth = AuthContext {
+        user_id: row.user_id.clone(),
+        session_id: row.session_id,
+        device_id: row.device_id,
+        platform: row.platform,
+        quota_bytes: row.quota_bytes,
+        via_cookie,
+    };
+    let vault = VaultRow {
+        id: row.v_id.unwrap_or_default(),
+        user_id: row.v_user_id.unwrap_or_default(),
+        name: row.v_name.unwrap_or_default(),
+        kdf_algorithm: row.v_kdf_algorithm.unwrap_or_default(),
+        kdf_salt: row.v_kdf_salt.unwrap_or_default(),
+        kdf_params_json: row.v_kdf_params_json.unwrap_or_default(),
+        wrapped_vault_key: row.v_wrapped_vault_key.unwrap_or_default(),
+        wrap_nonce: row.v_wrap_nonce.unwrap_or_default(),
+        key_version: row.v_key_version.unwrap_or(0),
+        used_bytes: row.v_used_bytes.unwrap_or(0),
+        current_bytes: row.v_current_bytes.unwrap_or(0),
+        history_bytes: row.v_history_bytes.unwrap_or(0),
+        reclaiming_bytes: row.v_reclaiming_bytes.unwrap_or(0),
+        file_count: row.v_file_count.unwrap_or(0),
+        version_count: row.v_version_count.unwrap_or(0),
+        retention_days: row.v_retention_days.unwrap_or(0),
+        max_versions: row.v_max_versions.unwrap_or(0),
+        last_synced_at: row.v_last_synced_at,
+        deleted_at: row.v_deleted_at,
+        created_at: row.v_created_at.unwrap_or(0),
+    };
+    Ok((auth, vault))
 }
 
 async fn dashboard_vaults(req: Request, env: &Env) -> ApiResult<Response> {
     let auth = authenticate(&req, env).await?;
     let db = env.d1("DB").map_err(db_err)?;
+    #[derive(Deserialize)]
+    struct DashboardRow {
+        id: String,
+        name: String,
+        key_version: i64,
+        used_bytes: i64,
+        current_bytes: i64,
+        history_bytes: i64,
+        reclaiming_bytes: i64,
+        file_count: i64,
+        version_count: i64,
+        retention_days: i64,
+        max_versions: i64,
+        last_synced_at: Option<i64>,
+        created_at: i64,
+    }
     let rows = db
         .prepare(
-            "SELECT id, user_id, name, kdf_algorithm, kdf_salt, kdf_params_json, wrapped_vault_key, \
-             wrap_nonce, key_version, used_bytes, current_bytes, history_bytes, reclaiming_bytes, \
-             file_count, version_count, retention_days, max_versions, last_synced_at, deleted_at, created_at \
-             FROM vaults WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY created_at ASC",
+            "SELECT id, name, key_version, used_bytes, current_bytes, history_bytes, \
+             reclaiming_bytes, file_count, version_count, retention_days, max_versions, \
+             last_synced_at, created_at \
+             FROM vaults WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 200",
         )
         .bind(&[js(&auth.user_id)])
         .map_err(db_err)?
         .all()
         .await
         .map_err(db_err)?
-        .results::<VaultRow>()
+        .results::<DashboardRow>()
         .map_err(db_err)?;
 
     let mut total_used = 0i64;
@@ -782,7 +884,21 @@ async fn dashboard_vaults(req: Request, env: &Env) -> ApiResult<Response> {
         total_current += r.current_bytes;
         total_history += r.history_bytes;
         total_reclaiming += r.reclaiming_bytes;
-        vaults.push(r.to_json());
+        vaults.push(json!({
+            "id": r.id,
+            "name": r.name,
+            "key_version": r.key_version,
+            "used_bytes": r.used_bytes,
+            "current_bytes": r.current_bytes,
+            "history_bytes": r.history_bytes,
+            "reclaiming_bytes": r.reclaiming_bytes,
+            "file_count": r.file_count,
+            "version_count": r.version_count,
+            "retention_days": r.retention_days,
+            "max_versions": r.max_versions,
+            "last_synced_at": r.last_synced_at,
+            "created_at": r.created_at
+        }));
     }
     let payload = json!({
         "total_used_bytes": total_used,
@@ -960,8 +1076,7 @@ async fn create_vault(mut req: Request, env: &Env) -> ApiResult<Response> {
 }
 
 async fn get_key_envelope(req: Request, env: &Env, vault_id: &str) -> ApiResult<Response> {
-    let auth = authenticate(&req, env).await?;
-    let row = require_vault(env, vault_id, &auth.user_id).await?;
+    let (_auth, row) = authenticate_vault(&req, env, vault_id).await?;
     Ok(json_response(
         &json!({
             "vault_id": row.id,
@@ -972,8 +1087,7 @@ async fn get_key_envelope(req: Request, env: &Env, vault_id: &str) -> ApiResult<
 }
 
 async fn patch_vault(mut req: Request, env: &Env, vault_id: &str) -> ApiResult<Response> {
-    let auth = authenticate(&req, env).await?;
-    let current = require_vault(env, vault_id, &auth.user_id).await?;
+    let (auth, current) = authenticate_vault(&req, env, vault_id).await?;
     let body: PatchVaultRequest = parse_body(&mut req).await?;
     let mut name = current.name.clone();
     let mut retention = current.retention_days;
@@ -1065,8 +1179,7 @@ async fn do_internal_json(
 }
 
 async fn delete_vault(req: Request, env: &Env, vault_id: &str) -> ApiResult<Response> {
-    let auth = authenticate(&req, env).await?;
-    require_vault(env, vault_id, &auth.user_id).await?;
+    let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
     let db = env.d1("DB").map_err(db_err)?;
     db.prepare("UPDATE vaults SET deleted_at = ?1 WHERE id = ?2")
         .bind(&[ji(now()), js(vault_id)])
@@ -1080,8 +1193,7 @@ async fn delete_vault(req: Request, env: &Env, vault_id: &str) -> ApiResult<Resp
 }
 
 async fn issue_sync_token(req: Request, env: &Env, vault_id: &str) -> ApiResult<Response> {
-    let auth = authenticate(&req, env).await?;
-    require_vault(env, vault_id, &auth.user_id).await?;
+    let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
     let ttl = env_i64(env, "SYNC_TOKEN_TTL_SECONDS", 120);
     let socket_auth = env_i64(env, "SOCKET_AUTH_SECONDS", 900);
     let now = now();
@@ -1119,8 +1231,7 @@ async fn issue_sync_token(req: Request, env: &Env, vault_id: &str) -> ApiResult<
 // ---------------------------------------------------------------------------
 
 async fn blobs_missing(mut req: Request, env: &Env, vault_id: &str) -> ApiResult<Response> {
-    let auth = authenticate(&req, env).await?;
-    require_vault(env, vault_id, &auth.user_id).await?;
+    let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
     let body: MissingBlobsRequest = parse_body(&mut req).await?;
     if body.hashes.is_empty() || body.hashes.len() > 200 {
         return Err(ApiError::bad_request(
@@ -1151,8 +1262,7 @@ async fn upload_blob(
     vault_id: &str,
     hash: &str,
 ) -> ApiResult<Response> {
-    let auth = authenticate(&req, env).await?;
-    require_vault(env, vault_id, &auth.user_id).await?;
+    let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
     if !is_sha256_hex(hash) {
         return Err(ApiError::bad_request("invalid ciphertextSha256"));
     }
@@ -1325,8 +1435,7 @@ struct UsedRow {
 }
 
 async fn download_blob(req: Request, env: &Env, vault_id: &str, hash: &str) -> ApiResult<Response> {
-    let auth = authenticate(&req, env).await?;
-    require_vault(env, vault_id, &auth.user_id).await?;
+    let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
     if !is_sha256_hex(hash) {
         return Err(ApiError::bad_request("invalid ciphertextSha256"));
     }
@@ -1429,8 +1538,7 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
         }
         (m, [prefix, vault_id, tail @ ..]) if *prefix == "vaults" && !tail.is_empty() => {
             validate_vault_id(vault_id)?;
-            let auth = authenticate(&req, env).await?;
-            let _vault = require_vault(env, vault_id, &auth.user_id).await?;
+            let (_auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
             let allowed = match (&m, tail) {
                 (Method::Post, [a]) => *a == "commits",
                 (Method::Get, [a]) => *a == "changes" || *a == "deleted",

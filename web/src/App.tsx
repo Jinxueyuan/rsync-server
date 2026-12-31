@@ -41,8 +41,9 @@ export default function App() {
       setAuthenticated(false)
       return
     }
+    setError(null)
     api<DashboardResponse>('/dashboard/vaults')
-      .then(() => setAuthenticated(true))
+      .then(() => { setAuthenticated(true); setError(null) })
       .catch((e: ApiError) => {
         if (e.status === 401) {
           setAuthenticated(false)
@@ -54,7 +55,14 @@ export default function App() {
   }, [path, navigate])
 
   if (error) {
-    return <div className="p-8 text-red-300">加载失败：{error}</div>
+    return (
+      <div className="p-8 text-red-300">
+        加载失败：{error}
+        <button className="ml-4 rounded-lg bg-slate-800 px-3 py-1 text-sm text-slate-100" onClick={() => window.location.reload()}>
+          重试
+        </button>
+      </div>
+    )
   }
   if (authenticated === null) {
     return <div className="p-8 text-slate-400">正在验证会话…</div>
@@ -154,7 +162,7 @@ function AuthPage({
     setBusy(true)
     setError(null)
     try {
-      const deviceId = 'dev_' + randomUlid()
+      const deviceId = stableDeviceId()
       const deviceName = `${navigator.platform || 'Web'} Browser`
       await api(`/auth/${mode}`, {
         method: 'POST',
@@ -232,19 +240,26 @@ function DashboardPage({ navigate }: { navigate: (to: string) => void }) {
   const [notice, setNotice] = useState<string | null>(null)
   const [busyVault, setBusyVault] = useState<string | null>(null)
 
+  const loadingRef = useRef(false)
   const load = useCallback(async () => {
+    if (loadingRef.current) return
+    loadingRef.current = true
     try {
       const d = await api<DashboardResponse>('/dashboard/vaults')
       setData(d)
       setError(null)
     } catch (e) {
       setError((e as ApiError).message)
+    } finally {
+      loadingRef.current = false
     }
   }, [])
 
   useEffect(() => {
     load()
-    const timer = window.setInterval(load, 15_000)
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') load()
+    }, 15_000)
     return () => window.clearInterval(timer)
   }, [load])
 
@@ -321,6 +336,13 @@ function VaultCard({
 }) {
   const [retention, setRetention] = useState(String(vault.retention_days))
   const [maxVersions, setMaxVersions] = useState(String(vault.max_versions))
+  const [policyDirty, setPolicyDirty] = useState(false)
+  useEffect(() => {
+    if (!policyDirty) {
+      setRetention(String(vault.retention_days))
+      setMaxVersions(String(vault.max_versions))
+    }
+  }, [vault.retention_days, vault.max_versions, policyDirty])
   const [purgeStatus, setPurgeStatus] = useState<string | null>(null)
 
   const total = Math.max(1, vault.used_bytes)
@@ -336,6 +358,7 @@ function VaultCard({
         body: JSON.stringify({ retention_days: Number(retention), max_versions: Number(maxVersions) }),
       })
       setNotice(`已更新 ${vault.name} 的保留策略`)
+      setPolicyDirty(false)
       await onChanged()
     } catch (e) {
       setNotice(`更新失败：${(e as ApiError).message}`)
@@ -418,7 +441,7 @@ function VaultCard({
           <input
             className="mt-1 block w-24 rounded-lg bg-slate-800 border border-slate-700 px-2 py-1 text-sm text-slate-100"
             value={retention}
-            onChange={(e) => setRetention(e.target.value.replace(/\D/g, ''))}
+            onChange={(e) => { setRetention(e.target.value.replace(/\D/g, '')); setPolicyDirty(true) }}
           />
         </label>
         <label className="text-xs text-slate-400">
@@ -426,7 +449,7 @@ function VaultCard({
           <input
             className="mt-1 block w-24 rounded-lg bg-slate-800 border border-slate-700 px-2 py-1 text-sm text-slate-100"
             value={maxVersions}
-            onChange={(e) => setMaxVersions(e.target.value.replace(/\D/g, ''))}
+            onChange={(e) => { setMaxVersions(e.target.value.replace(/\D/g, '')); setPolicyDirty(true) }}
           />
         </label>
         <button disabled={busy} onClick={savePolicy} className="rounded-lg border border-slate-600 px-3 py-1.5 text-sm hover:border-emerald-400 disabled:opacity-50">保存策略</button>
@@ -510,7 +533,22 @@ function randomUlid() {
   crypto.getRandomValues(bytes)
   let out = ''
   for (let i = 0; i < 26; i++) {
-    out += CROCKFORD[bytes[i % 16] % 32]
+    out += CROCKFORD[bytes[i % 16] & 31]
   }
   return out
+}
+
+// One stable device identity per browser, so re-login does not pile up a new
+// "device" session every time.
+function stableDeviceId(): string {
+  const KEY = 'rsync-device-id'
+  try {
+    const existing = window.localStorage.getItem(KEY)
+    if (existing && /^dev_[0-9A-HJKMNP-TV-Z]{26}$/.test(existing)) return existing
+    const fresh = 'dev_' + randomUlid()
+    window.localStorage.setItem(KEY, fresh)
+    return fresh
+  } catch {
+    return 'dev_' + randomUlid()
+  }
 }
