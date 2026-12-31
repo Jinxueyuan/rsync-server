@@ -188,11 +188,6 @@ struct FileIdRow {
     file_id: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct RevokedRow {
-    revoked_at: Option<i64>,
-}
-
 #[durable_object]
 pub struct SyncCoordinator {
     pub(super) state: State,
@@ -576,7 +571,7 @@ impl DurableObject for SyncCoordinator {
         match msg_type {
             "reauthenticate" => {
                 let token = parsed.get("token").and_then(|v| v.as_str()).unwrap_or("");
-                let secret = jwt_secret(&self.env).unwrap_or_default();
+                let secret = jwt_secret(&self.env).unwrap_or_else(|_| "\0invalid".to_string());
                 let verified = verify_jwt(token, &secret, "sync").ok().filter(|c| {
                     c.vlt.as_deref() == Some(vault_id.as_str())
                         && (hello_state.session_id.is_empty() || c.sid == hello_state.session_id)
@@ -585,13 +580,18 @@ impl DurableObject for SyncCoordinator {
                 let mut session_ok = verified.is_some();
                 if let Some(c) = &verified {
                     if let Ok(db) = self.env.d1("DB") {
+                        #[derive(Deserialize)]
+                        struct LiveRow {
+                            revoked_at: Option<i64>,
+                            expires_at: i64,
+                        }
                         match db
-                            .prepare("SELECT revoked_at FROM sessions WHERE id = ?1")
+                            .prepare("SELECT revoked_at, expires_at FROM sessions WHERE id = ?1")
                             .bind(&[js(&c.sid)])?
-                            .first::<RevokedRow>(None)
+                            .first::<LiveRow>(None)
                             .await
                         {
-                            Ok(Some(r)) if r.revoked_at.is_none() => {}
+                            Ok(Some(r)) if r.revoked_at.is_none() && r.expires_at > now_ms() => {}
                             _ => session_ok = false,
                         }
                     } else {
@@ -690,7 +690,7 @@ impl SyncCoordinator {
             // Deleted vaults stay tombstoned: in-flight requests that were
             // authenticated before deletion must not resurrect data.
             let tombstoned = kv_get(&sql, "vault_deleted").ok().flatten().as_deref() == Some("1");
-            if tombstoned && tail != ["_internal", "vault-delete"] {
+            if tombstoned && tail.first().map(|s| s.as_str()) != Some("_internal") {
                 return Err(ApiError::new(
                     410,
                     "vault_deleted",
@@ -708,6 +708,7 @@ impl SyncCoordinator {
             (Method::Post, ["_internal", "vault-delete"]) => {
                 self.handle_vault_delete(&vault_id).await
             }
+            (Method::Post, ["_internal", "close-session"]) => self.handle_close_session(req).await,
             (Method::Post, ["blobs", "missing"]) => self.handle_missing(req).await,
             (Method::Post, ["blobs", hash, "register"]) => {
                 let hash = hash.to_string();

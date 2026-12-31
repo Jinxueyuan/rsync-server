@@ -116,11 +116,15 @@ impl SyncCoordinator {
         let msg = format!("{{\"type\":\"cursor_advanced\",\"cursor\":{}}}", cursor);
         let exclude_tag = exclude_device.map(|d| format!("dev:{}", d));
         for ws in self.state.get_websockets() {
-            if let Ok(Some(state)) = ws.deserialize_attachment::<HelloState>() {
-                if state.auth_expires_at > 0 && now_ms() > state.auth_expires_at {
-                    let _ = ws.close(Some(4401), Some("socket authentication expired"));
-                    continue;
+            match ws.deserialize_attachment::<HelloState>() {
+                Ok(Some(state)) if state.hello => {
+                    if state.auth_expires_at > 0 && now_ms() > state.auth_expires_at {
+                        let _ = ws.close(Some(4401), Some("socket authentication expired"));
+                        continue;
+                    }
                 }
+                // No hello yet (or unreadable attachment): no broadcasts.
+                _ => continue,
             }
             if let Some(tag) = &exclude_tag {
                 let tags = self.state.get_tags(&ws);

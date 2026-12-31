@@ -51,6 +51,15 @@ function TurnstileField({ value, onChange }: { value: string; onChange: (v: stri
   if (TURNSTILE_SITE_KEY) {
     return <div ref={ref} />
   }
+  if (!import.meta.env.DEV) {
+    // Production build without a site key: fail visibly instead of offering
+    // a manual-token fallback that invites enabling ALLOW_DEV_BYPASS.
+    return (
+      <div className="text-xs text-red-400">
+        人机验证未配置（构建时缺少 VITE_TURNSTILE_SITE_KEY），无法登录。
+      </div>
+    )
+  }
   return (
     <div>
       <label className="text-xs text-slate-400">Turnstile Token（本地开发：任意非空值，需 ALLOW_DEV_BYPASS=1）</label>

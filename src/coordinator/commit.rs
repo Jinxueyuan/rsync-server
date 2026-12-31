@@ -10,13 +10,8 @@ pub(super) async fn parse_json_body_limited<T: for<'de> Deserialize<'de>>(
     req: &mut Request,
     max_bytes: usize,
 ) -> ApiResult<T> {
-    let text = req
-        .text()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("failed to read body: {e}")))?;
-    if text.len() > max_bytes {
-        return Err(ApiError::bad_request("request body too large"));
-    }
+    let bytes = read_body_limited(req, max_bytes).await?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     if text.trim().is_empty() {
         return Err(ApiError::bad_request("request body is required"));
     }

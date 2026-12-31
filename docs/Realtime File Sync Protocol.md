@@ -36,7 +36,7 @@
 
 1. **零明文原则**：服务端拒绝接收明文文件路径与未加密密钥。所有 `encrypted_path`、`encrypted_meta`、`wrapped_vault_key` 均固定为无填充 `base64url` 编码的 AEAD 密文。
 2. **算法固定值**：
-   - 主密钥派生：`Argon2id`，推荐参数 `m_kib = 65536`、`t = 3`、`p = 1`、32 字节随机盐；服务端接受范围为 `m_kib` 8192..1048576、`t` 1..10、`p` 1..8，超出返回 `400 bad_request`。
+   - 主密钥派生：`Argon2id`，推荐参数 `m_kib = 65536`、`t = 3`、`p = 1`、32 字节随机盐；服务端接受范围为 `m_kib` 16384..262144、`t` 2..5、`p` 1..4 且 `m_kib*t` ≤524288，超出返回 `400 bad_request`。
    - 子密钥派生：`HKDF-SHA256`（`ContentKey`、`PathKey`、`PathMacKey`）。
    - 认证加密：`XChaCha20-Poly1305`（24 字节 CSPRNG Nonce + 16 字节 Tag）。
 3. **密文块二进制格式**：`[version(1B)=0x01 | nonce(24B) | ciphertext | poly1305_tag(16B)]`，明文固定按 **2 MiB（2,097,152 字节）** 切块。服务端上传时校验首字节 `version == 0x01` 且总长度在 41..2,097,193 字节之间，不满足返回 `400 bad_request`。
@@ -77,7 +77,8 @@
 | `400` | `bad_request` | 字段缺失、参数越界、密文编码非法、哈希非 64 位小写十六进制 |
 | `401` | `unauthorized` | 未携带凭证或 Access Token 已过期，客户端调用 `/api/v1/auth/refresh`；**例外**：登录失败也返回此码，此时不应触发 refresh，应提示凭据错误 |
 | `401` | `session_revoked` | Refresh Token 已过期/被吊销，或普通请求对应的 session 已吊销/过期；客户端清除本地登录态并跳转登录页 |
-| `403` | `forbidden` | 无目标 Vault 权限、Turnstile 校验失败或 `Origin` 校验不通过 |
+| `403` | `forbidden` | Turnstile 校验失败或 `Origin` 校验不通过（scheme/host/port 须与服务一致）；他人 Vault 与不存在的 Vault 同样返回 `404`，不泄露存在性 |
+| `403` | `step_up_required` | `history/purge` 要求 access token 签发不超过 600 秒；客户端先 refresh 再重试 |
 | `404` | `not_found` | Vault、文件、历史版本或密文块不存在 |
 | `409` | `stale_revision` | 提交或恢复时 `base_revision` / `expected_revision` 落后；客户端拉取 `/changes` 并在本地解密执行三方合并与冲突副本处理 |
 | `409` | `path_conflict` | commit upsert 或 restore 时 `path_hash` 命中其他活跃文件；`details` 含 `path_hash` 与 `conflicting_file_id`。restore 场景客户端在本地解密重命名并携带 `override_encrypted_path` 与 `override_path_hash` 重新提交 |
@@ -93,7 +94,7 @@
 
 `details` 字段可选，多数错误不携带。携带时形状固定：`stale_revision` 为 `{current_revision, current_cursor}`；`path_conflict` 为 `{path_hash, conflicting_file_id}`；`missing_blobs` 为 `{missing: [hash...]}`；`quota_exceeded` 为 `{quota_bytes, used_bytes}`；`rate_limited` 为 `{retry_after}`（秒，同时有 `Retry-After` 响应头）。
 
-服务端硬性限流（D1 固定窗口，窗口按 epoch 对齐，Turnstile 通过后计数，成功请求也计数，字段校验失败不计数）：登录同一 IP+邮箱 20 次/10 分钟、同一 IP 60 次/10 分钟；注册同一 IP 20 次/小时。
+服务端硬性限流（D1 固定窗口，窗口按 epoch 对齐，成功请求也计数，字段校验失败不计数；IPv6 按 /64 前缀分桶）：登录同一 IP 60 次/10 分钟（Turnstile 校验前计数，防放大）、同一 IP+邮箱 20 次/10 分钟、同一邮箱全局 100 次/小时；注册同一 IP 20 次/小时（Turnstile 前计数）；refresh 同一 IP 60 次/10 分钟。
 请求体上限逐端点：普通 JSON 256KiB；可选体接口（refresh/logout 等）16KiB；`commits` 16MiB；DO 接口（`blobs/missing`、`restore`、`history/purge` 等）64KiB。密码 ≥12 字符且 ≤1024 字节；chunk 引用上限为**每个 mutation** ≤65536；单块 ≤2,097,193 字节；`encrypted_path` ≤8192 字符、`encrypted_meta` ≤65536 字符。超限返回 `400 bad_request`。
 
 ---
@@ -116,7 +117,7 @@
   "platform": "web"
 }
 ```
-> 约束：`email` 大小写不敏感（服务端统一小写存储与比对），已存在返回 `409 email_conflict`。`password` 最小长度 12 字符、最大 1024 字节，仅用于账号认证，服务端使用 Web Crypto `PBKDF2-SHA256`（100,000 次迭代）存储，绝不参与 E2EE 密钥派生。`device_id` 必须为 `dev_<ULID>`；`device_name` 去除首尾空白后长度 1..128；`platform` 仅允许 `android`、`windows`、`web`。Turnstile：token 缺失/为空返回 `400 bad_request`，校验失败返回 `403 forbidden`，服务端 secret 未配置返回 `500 internal_error`。
+> 约束：`email` 大小写不敏感（服务端统一小写存储与比对），已存在返回 `409 email_conflict`。`password` 最小长度 12 字符、最大 1024 字节，仅用于账号认证，服务端使用 Web Crypto `PBKDF2-SHA256`（600,000 次迭代，存量哈希在登录成功时透明升级）存储，绝不参与 E2EE 密钥派生。`device_id` 必须为 `dev_<ULID>`；`device_name` 去除首尾空白后长度 1..128；`platform` 仅允许 `android`、`windows`、`web`，为登录时自报字段：`web` 会话被禁止访问数据面只是 cookie 会话隔离（防 XSS/CSRF 借用已签发的 web 会话），不是客户端身份证明，持有账号凭据者声明 `windows` 即可获得数据面权限；`device_id` 同理为账号内自报标识。Turnstile：token 缺失/为空返回 `400 bad_request`，校验失败返回 `403 forbidden`，服务端 secret 未配置返回 `500 internal_error`。
 
 **响应（`201 Created`）**：
 ```json

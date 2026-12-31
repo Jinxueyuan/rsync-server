@@ -46,21 +46,39 @@ impl SyncCoordinator {
         if claims.vlt.as_deref() != Some(vault_id) {
             return Err(ApiError::forbidden("sync token vault mismatch"));
         }
-        // Ensure the underlying session has not been revoked (fail closed).
+        // Ensure the underlying session is live and the vault still exists
+        // (fail closed on any doubt).
         let db = self.env.d1("DB")?;
+        #[derive(Deserialize)]
+        struct LiveRow {
+            revoked_at: Option<i64>,
+            expires_at: i64,
+            vault_deleted_at: Option<i64>,
+            vault_id: Option<String>,
+        }
         let row = db
-            .prepare("SELECT revoked_at FROM sessions WHERE id = ?1")
-            .bind(&[js(&claims.sid)])?
-            .first::<RevokedRow>(None)
+            .prepare(
+                "SELECT s.revoked_at AS revoked_at, s.expires_at AS expires_at, \
+                 v.deleted_at AS vault_deleted_at, v.id AS vault_id \
+                 FROM sessions s LEFT JOIN vaults v ON v.id = ?2 WHERE s.id = ?1",
+            )
+            .bind(&[js(&claims.sid), js(vault_id)])?
+            .first::<LiveRow>(None)
             .await?;
         match row {
-            Some(r) if r.revoked_at.is_none() => {}
+            Some(r)
+                if r.revoked_at.is_none()
+                    && r.expires_at > now_ms()
+                    && r.vault_id.is_some()
+                    && r.vault_deleted_at.is_none() => {}
             _ => return Err(ApiError::session_revoked("session revoked")),
         }
 
         let pair = WebSocketPair::new()?;
         let tag = format!("dev:{}", claims.dev);
-        self.state.accept_websocket_with_tags(&pair.server, &[&tag]);
+        let sid_tag = format!("sid:{}", claims.sid);
+        self.state
+            .accept_websocket_with_tags(&pair.server, &[&tag, &sid_tag]);
         let _ = pair.server.serialize_attachment(HelloState {
             hello: false,
             session_id: claims.sid.clone(),
@@ -188,10 +206,26 @@ impl SyncCoordinator {
             vec![sv_i(after_cursor), sv_i(limit + 1)],
         )
         ?;
-        let has_more = rows.len() as i64 > limit;
+        // Byte-bounded page: a limit-count page of large snapshots could
+        // otherwise reach hundreds of MB in one response.
+        let mut byte_budget: i64 = 4 * 1024 * 1024;
+        let mut taken = 0usize;
+        for r in &rows {
+            if taken >= limit as usize {
+                break;
+            }
+            let size =
+                (r.encrypted_path.len() + r.encrypted_meta.len() + r.chunks_json.len()) as i64;
+            if taken > 0 && size > byte_budget {
+                break;
+            }
+            byte_budget -= size;
+            taken += 1;
+        }
+        let has_more = rows.len() > taken;
         let changes: Vec<ChangeItem> = rows
             .into_iter()
-            .take(limit as usize)
+            .take(taken)
             .map(|r| ChangeItem {
                 cursor: r.cursor,
                 op: r.op,

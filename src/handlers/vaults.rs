@@ -131,7 +131,8 @@ pub(super) async fn authenticate_vault(
         return Err(ApiError::not_found("vault not found"));
     }
     if row.v_user_id.as_deref() != Some(row.user_id.as_str()) {
-        return Err(ApiError::forbidden("no permission for this vault"));
+        // Same response as a nonexistent vault: do not leak existence.
+        return Err(ApiError::not_found("vault not found"));
     }
     let auth = AuthContext {
         user_id: row.user_id.clone(),
@@ -139,6 +140,7 @@ pub(super) async fn authenticate_vault(
         device_id: row.device_id,
         platform: row.platform,
         quota_bytes: row.quota_bytes,
+        iat: claims.iat,
     };
     let vault = VaultRow {
         id: row.v_id.unwrap_or_default(),
@@ -266,9 +268,10 @@ pub(super) fn validate_key_envelope(envelope: &KeyEnvelope) -> ApiResult<()> {
     // that OOM or hang every other device at unlock time. The protocol's
     // fixed parameters are m_kib=65536, t=3, p=1.
     let params = &envelope.kdf_params;
-    if !(8192..=1_048_576).contains(&params.m_kib)
-        || !(1..=10).contains(&params.t)
-        || !(1..=8).contains(&params.p)
+    if !(16_384..=262_144).contains(&params.m_kib)
+        || !(2..=5).contains(&params.t)
+        || !(1..=4).contains(&params.p)
+        || params.m_kib.saturating_mul(params.t) > 524_288
     {
         return Err(ApiError::bad_request("invalid kdf_params"));
     }

@@ -19,7 +19,7 @@ use vaults::*;
 /// Well-formed PBKDF2 hash of a random non-password, used to equalize login
 /// timing for unregistered emails.
 const DUMMY_PASSWORD_HASH: &str =
-    "pbkdf2_sha256$100000$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    "pbkdf2_sha256$600000$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 fn js(s: &str) -> JsValue {
     JsValue::from_str(s)
@@ -34,13 +34,8 @@ fn now() -> i64 {
 }
 
 async fn parse_body<T: for<'de> Deserialize<'de>>(req: &mut Request) -> ApiResult<T> {
-    let text = req
-        .text()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("failed to read body: {e}")))?;
-    if text.len() > MAX_JSON_BODY_BYTES {
-        return Err(ApiError::bad_request("request body too large"));
-    }
+    let bytes = read_body_limited(req, MAX_JSON_BODY_BYTES).await?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     if text.trim().is_empty() {
         return Err(ApiError::bad_request("request body is required"));
     }
@@ -51,13 +46,8 @@ async fn parse_body<T: for<'de> Deserialize<'de>>(req: &mut Request) -> ApiResul
 async fn parse_optional_body<T: for<'de> Deserialize<'de> + Default>(
     req: &mut Request,
 ) -> ApiResult<T> {
-    let text = req
-        .text()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("failed to read body: {e}")))?;
-    if text.len() > MAX_OPTIONAL_BODY_BYTES {
-        return Err(ApiError::bad_request("request body too large"));
-    }
+    let bytes = read_body_limited(req, MAX_OPTIONAL_BODY_BYTES).await?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     if text.trim().is_empty() {
         return Ok(T::default());
     }
@@ -113,6 +103,7 @@ fn client_ip(req: &Request) -> String {
         .ok()
         .flatten()
         .filter(|v| !v.trim().is_empty())
+        .map(|v| normalize_ip_for_limit(&v))
         .unwrap_or_else(|| "unknown".to_string())
 }
 
@@ -141,6 +132,16 @@ async fn check_rate_limit(
     )
     .await?;
     let count = row.map(|r| r.count).unwrap_or(1);
+    if count == 1 {
+        // Opportunistic cleanup so the table cannot grow without bound
+        // under IP rotation.
+        let _ = db_run(
+            db,
+            "DELETE FROM auth_rate_limits WHERE window_start < ?1",
+            &[ji(now - 86_400_000)],
+        )
+        .await;
+    }
     if count > limit {
         log_event(
             "rate_limited",
@@ -245,6 +246,16 @@ async fn dispatch(req: Request, env: &Env) -> ApiResult<Response> {
             };
             if !allowed {
                 return Err(ApiError::not_found("route not found"));
+            }
+            // Irreversible history purge requires a freshly issued access
+            // token (step-up): a long-lived stolen token alone is not
+            // enough. Clients refresh and retry on step_up_required.
+            if tail == ["history", "purge"] && now() / 1000 - auth.iat > 600 {
+                return Err(ApiError::new(
+                    403,
+                    "step_up_required",
+                    "history purge requires a recently issued access token; refresh and retry",
+                ));
             }
             forward_to_do(req, env, vault_id, Some(&auth.device_id)).await
         }

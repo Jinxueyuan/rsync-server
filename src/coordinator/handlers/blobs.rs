@@ -137,6 +137,26 @@ impl SyncCoordinator {
         Ok(json_response(&json!({ "ok": true }), 200))
     }
 
+    /// Close every websocket belonging to a revoked/logged-out session so
+    /// revocation takes effect immediately instead of at socket-auth expiry.
+    pub(in crate::coordinator) async fn handle_close_session(
+        &self,
+        mut req: Request,
+    ) -> ApiResult<Response> {
+        #[derive(Deserialize)]
+        struct Body {
+            session_id: String,
+        }
+        let body: Body = parse_json_body(&mut req).await?;
+        let tag = format!("sid:{}", body.session_id);
+        let mut closed = 0;
+        for ws in self.state.get_websockets_with_tag(&tag) {
+            let _ = ws.close(Some(4401), Some("session revoked"));
+            closed += 1;
+        }
+        Ok(json_response(&json!({ "closed": closed }), 200))
+    }
+
     pub(in crate::coordinator) async fn handle_vault_delete(
         &self,
         vault_id: &str,

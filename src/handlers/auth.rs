@@ -104,8 +104,8 @@ pub(super) async fn register(mut req: Request, env: &Env) -> ApiResult<Response>
         ));
     }
     let device_name = validate_device(&body)?;
-    verify_turnstile(env, &req, &body.turnstile_token).await?;
-
+    // Cheap IP limit first so unauthenticated floods cannot amplify into
+    // Turnstile siteverify calls.
     let db = env.d1("DB").map_err(db_err)?;
     check_rate_limit(
         &db,
@@ -114,6 +114,7 @@ pub(super) async fn register(mut req: Request, env: &Env) -> ApiResult<Response>
         3_600_000,
     )
     .await?;
+    verify_turnstile(env, &req, &body.turnstile_token).await?;
     let existing =
         db_first::<EmailRow>(&db, "SELECT id FROM users WHERE email = ?1", &[js(&email)]).await?;
     if existing.is_some() {
@@ -194,8 +195,6 @@ pub(super) async fn login(mut req: Request, env: &Env) -> ApiResult<Response> {
     if body.password.len() > 1024 {
         return Err(ApiError::unauthorized("invalid email or password"));
     }
-    verify_turnstile(env, &req, &body.turnstile_token).await?;
-
     let db = env.d1("DB").map_err(db_err)?;
     let ip = client_ip(&req);
     check_rate_limit(
@@ -205,11 +204,21 @@ pub(super) async fn login(mut req: Request, env: &Env) -> ApiResult<Response> {
         600_000,
     )
     .await?;
+    verify_turnstile(env, &req, &body.turnstile_token).await?;
     check_rate_limit(
         &db,
         &format!("login:{}", sha256_hex(format!("{ip}|{email}").as_bytes())),
         20,
         600_000,
+    )
+    .await?;
+    // Per-account dimension: distributed credential stuffing against one
+    // mailbox is capped regardless of source IP.
+    check_rate_limit(
+        &db,
+        &format!("login-email:{}", sha256_hex(email.as_bytes())),
+        100,
+        3_600_000,
     )
     .await?;
     let user = db_first::<UserRow>(
@@ -226,6 +235,19 @@ pub(super) async fn login(mut req: Request, env: &Env) -> ApiResult<Response> {
     };
     if !verify_password(&body.password, &user.password_hash).await {
         return Err(ApiError::unauthorized("invalid email or password"));
+    }
+    // Transparent hash upgrade when the stored iteration count is below
+    // the current baseline.
+    let db2 = env.d1("DB").map_err(db_err)?;
+    if password_iterations(&user.password_hash) < PBKDF2_ITERATIONS {
+        if let Ok(upgraded) = hash_password(&body.password).await {
+            let _ = db_run(
+                &db2,
+                "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                &[js(&upgraded), js(&user.id)],
+            )
+            .await;
+        }
     }
 
     let now = now();
@@ -256,23 +278,23 @@ pub(super) struct SessionRow {
 }
 
 pub(super) async fn refresh(mut req: Request, env: &Env) -> ApiResult<Response> {
+    {
+        let db = env.d1("DB").map_err(db_err)?;
+        check_rate_limit(
+            &db,
+            &format!("refresh:{}", sha256_hex(client_ip(&req).as_bytes())),
+            60,
+            600_000,
+        )
+        .await?;
+    }
     let body: RefreshRequest = parse_optional_body(&mut req).await?;
     let cookie_refresh = get_cookie(&req, "refresh_token");
     let via_cookie =
         body.refresh_token.as_deref().unwrap_or("").is_empty() && cookie_refresh.is_some();
     if via_cookie && req.method() != Method::Get {
         // Origin check for cookie-authenticated web refresh.
-        let origin = req
-            .headers()
-            .get("Origin")
-            .ok()
-            .flatten()
-            .ok_or_else(|| ApiError::forbidden("missing Origin header"))?;
-        let req_url = req.url().map_err(|_| ApiError::internal("invalid url"))?;
-        let origin_url = Url::parse(&origin).map_err(|_| ApiError::forbidden("invalid Origin"))?;
-        if origin_url.host_str() != req_url.host_str() {
-            return Err(ApiError::forbidden("Origin does not match service domain"));
-        }
+        check_origin(&req)?;
     }
     let token = body
         .refresh_token
@@ -389,6 +411,32 @@ pub(super) struct HistoryRow {
     rotated_at: i64,
 }
 
+/// Best-effort: close the session's websockets in every vault DO so
+/// revocation/logout disconnects realtime clients immediately.
+async fn close_session_websockets(env: &Env, db: &d1::D1Database, user_id: &str, session_id: &str) {
+    #[derive(Deserialize)]
+    struct VaultIdRow {
+        id: String,
+    }
+    let vaults = db_all::<VaultIdRow>(
+        db,
+        "SELECT id FROM vaults WHERE user_id = ?1 AND deleted_at IS NULL",
+        &[js(user_id)],
+    )
+    .await
+    .unwrap_or_default();
+    for v in vaults {
+        let _ = do_internal_json(
+            env,
+            &v.id,
+            Method::Post,
+            "/_internal/close-session",
+            Some(&json!({ "session_id": session_id })),
+        )
+        .await;
+    }
+}
+
 pub(super) async fn logout(mut req: Request, env: &Env) -> ApiResult<Response> {
     let body: LogoutRequest = parse_optional_body(&mut req).await.unwrap_or_default();
     let cookie_refresh = get_cookie(&req, "refresh_token");
@@ -397,18 +445,7 @@ pub(super) async fn logout(mut req: Request, env: &Env) -> ApiResult<Response> {
         {
             // Even with an Authorization header: cookie presence means a
             // browser context, so CSRF rules apply.
-            let origin = req
-                .headers()
-                .get("Origin")
-                .ok()
-                .flatten()
-                .ok_or_else(|| ApiError::forbidden("missing Origin header"))?;
-            let req_url = req.url().map_err(|_| ApiError::internal("invalid url"))?;
-            let origin_url =
-                Url::parse(&origin).map_err(|_| ApiError::forbidden("invalid Origin"))?;
-            if origin_url.host_str() != req_url.host_str() {
-                return Err(ApiError::forbidden("Origin does not match service domain"));
-            }
+            check_origin(&req)?;
         }
     }
     let db = env.d1("DB").map_err(db_err)?;
@@ -445,6 +482,19 @@ pub(super) async fn logout(mut req: Request, env: &Env) -> ApiResult<Response> {
             &[ji(now), js(&sid)],
         )
         .await?;
+        #[derive(Deserialize)]
+        struct OwnerRow {
+            user_id: String,
+        }
+        if let Ok(Some(owner)) = db_first::<OwnerRow>(
+            &db,
+            "SELECT user_id FROM sessions WHERE id = ?1",
+            &[js(&sid)],
+        )
+        .await
+        {
+            close_session_websockets(env, &db, &owner.user_id, &sid).await;
+        }
     }
     let mut resp = empty_response(204);
     clear_auth_cookies(resp.headers_mut());
@@ -511,9 +561,7 @@ pub(super) async fn revoke_session(
         return Err(ApiError::not_found("session not found"));
     };
     if row.user_id != auth.user_id {
-        return Err(ApiError::forbidden(
-            "session does not belong to current user",
-        ));
+        return Err(ApiError::not_found("session not found"));
     }
     db_run(
         &db,
@@ -521,6 +569,7 @@ pub(super) async fn revoke_session(
         &[ji(now()), js(session_id)],
     )
     .await?;
+    close_session_websockets(env, &db, &auth.user_id, session_id).await;
     Ok(empty_response(204))
 }
 

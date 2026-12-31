@@ -14,7 +14,7 @@ pub const REFRESH_TTL_SECONDS: i64 = 30 * 24 * 3600;
 pub const REFRESH_REPLAY_GRACE_MS: i64 = 3_000;
 /// PBKDF2-HMAC-SHA256 iterations for password hashing. Stored hashes carry
 /// their own iteration count, so raising this only affects new hashes.
-pub const PBKDF2_ITERATIONS: u32 = 100_000;
+pub const PBKDF2_ITERATIONS: u32 = 600_000;
 
 /// Default account storage quota (10 GiB).
 pub const DEFAULT_QUOTA_BYTES: i64 = 10 * 1024 * 1024 * 1024;

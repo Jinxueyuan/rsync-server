@@ -143,16 +143,30 @@ pub async fn verify_password(password: &str, stored: &str) -> bool {
         .unwrap_or(0);
     let salt = parts.next().and_then(|s| b64u_decode(s).ok());
     let expected = parts.next().and_then(|s| b64u_decode(s).ok());
-    if algo != "pbkdf2_sha256" || iterations == 0 {
+    // Clamp stored parameters: a polluted row must not turn login into a
+    // PBKDF2 denial of service.
+    if algo != "pbkdf2_sha256" || !(10_000..=2_000_000).contains(&iterations) {
         return false;
     }
     let (Some(salt), Some(expected)) = (salt, expected) else {
         return false;
     };
+    if !(8..=64).contains(&salt.len()) || expected.len() != 32 {
+        return false;
+    }
     match subtle_derive_bits(password, &salt, iterations).await {
         Ok(actual) => constant_time_eq(&actual, &expected),
         Err(_) => false,
     }
+}
+
+/// Stored PBKDF2 iteration count, for transparent upgrade on login.
+pub fn password_iterations(stored: &str) -> u32 {
+    stored
+        .split('$')
+        .nth(1)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0)
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -230,6 +244,8 @@ pub struct AuthContext {
     pub device_id: String,
     pub platform: String,
     pub quota_bytes: i64,
+    /// Access-token issue time (unix seconds), for step-up checks.
+    pub iat: i64,
 }
 
 impl AuthContext {
@@ -266,7 +282,10 @@ pub(crate) fn check_origin(req: &Request) -> ApiResult<()> {
         .map_err(|_| ApiError::internal("invalid request url"))?;
     let origin_url =
         Url::parse(&origin).map_err(|_| ApiError::forbidden("invalid Origin header"))?;
-    if origin_url.host_str() != req_url.host_str() {
+    if origin_url.host_str() != req_url.host_str()
+        || origin_url.scheme() != req_url.scheme()
+        || origin_url.port_or_known_default() != req_url.port_or_known_default()
+    {
         return Err(ApiError::forbidden("Origin does not match service domain"));
     }
     Ok(())
@@ -333,6 +352,7 @@ pub async fn authenticate(req: &Request, env: &Env) -> ApiResult<AuthContext> {
         device_id: row.device_id,
         platform: row.platform,
         quota_bytes: row.quota_bytes,
+        iat: claims.iat,
     })
 }
 
@@ -397,7 +417,15 @@ pub async fn verify_turnstile(env: &Env, req: &Request, token: &str) -> ApiResul
         .json()
         .await
         .map_err(|_| ApiError::forbidden("turnstile verification failed"))?;
-    if body.get("success").and_then(|v| v.as_bool()) == Some(true) {
+    let hostname_ok = match body.get("hostname").and_then(|v| v.as_str()) {
+        Some(h) => req
+            .url()
+            .ok()
+            .and_then(|u| u.host_str().map(|host| host == h))
+            .unwrap_or(false),
+        None => true,
+    };
+    if body.get("success").and_then(|v| v.as_bool()) == Some(true) && hostname_ok {
         Ok(())
     } else {
         Err(ApiError::forbidden("turnstile verification failed"))

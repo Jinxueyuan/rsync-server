@@ -90,7 +90,11 @@ impl ApiError {
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
-        Self::new(500, "internal_error", message)
+        let message = message.into();
+        // Detail goes to logs only; clients get a generic message so error
+        // responses do not leak schema/config internals.
+        console_error!("internal_error: {message}");
+        Self::new(500, "internal_error", "internal error")
     }
 
     pub fn to_response(&self) -> Response {
@@ -111,6 +115,7 @@ impl ApiError {
         resp = resp.with_status(self.status);
         let headers = resp.headers_mut();
         let _ = headers.set("Content-Type", "application/json; charset=utf-8");
+        let _ = headers.set("X-Content-Type-Options", "nosniff");
         if self.status == 429 {
             let retry = self
                 .details
@@ -151,6 +156,7 @@ pub fn json_response(value: &Value, status: u16) -> Response {
     let _ = resp
         .headers_mut()
         .set("Content-Type", "application/json; charset=utf-8");
+    let _ = resp.headers_mut().set("X-Content-Type-Options", "nosniff");
     resp
 }
 
