@@ -506,9 +506,23 @@ pub(super) async fn forward_to_do(
     session_device: Option<&str>,
 ) -> ApiResult<Response> {
     if let Some(device) = session_device {
-        if let Ok(headers) = req.headers_mut() {
-            let _ = headers.set("X-Session-Device-Id", device);
-        }
+        // Inbound request headers are immutable; clone_mut() rebuilds the
+        // request with mutable headers. Strip any client-supplied stamp and
+        // set ours from the authenticated session. Fail closed: never
+        // forward an unstamped request the DO would have to trust.
+        let mut stamped = req
+            .clone_mut()
+            .map_err(|e| ApiError::internal(format!("clone request: {e}")))?;
+        let headers = stamped
+            .headers_mut()
+            .map_err(|e| ApiError::internal(format!("mutable headers: {e}")))?;
+        headers
+            .delete("X-Session-Device-Id")
+            .map_err(|e| ApiError::internal(format!("strip device header: {e}")))?;
+        headers
+            .set("X-Session-Device-Id", device)
+            .map_err(|e| ApiError::internal(format!("stamp device header: {e}")))?;
+        req = stamped;
     }
     let stub = do_stub(env, vault_id).await?;
     stub.fetch_with_request(req)
@@ -549,8 +563,25 @@ pub(super) async fn delete_vault(req: Request, env: &Env, vault_id: &str) -> Api
         &[ji(now()), js(vault_id)],
     )
     .await?;
-    // Notify the coordinator to close websockets and run batched cleanup.
-    let _ = do_internal_json(env, vault_id, Method::Post, "/_internal/vault-delete", None).await;
+    // Notify the coordinator to tombstone the vault, close websockets and
+    // run batched cleanup. Retry inline: if this never lands, in-flight
+    // requests could resurrect deleted data in the DO.
+    let mut notified = false;
+    for _ in 0..3 {
+        match do_internal_json(env, vault_id, Method::Post, "/_internal/vault-delete", None).await {
+            Ok(resp) if resp.status_code() < 400 => {
+                notified = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if !notified {
+        log_event(
+            "vault_delete_notify_failed",
+            json!({ "vault_id": vault_id }),
+        );
+    }
     Ok(json_response(&json!({ "status": "deleting" }), 202))
 }
 

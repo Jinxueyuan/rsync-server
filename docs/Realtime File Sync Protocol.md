@@ -85,6 +85,8 @@
 | `409` | `email_conflict` | 注册邮箱已存在 |
 | `409` | `name_conflict` | 同一用户下 Vault 名已存在（创建或 PATCH 改名） |
 | `409` | `missing_blobs` | `commit` 引用的密文块不存在或正在被 GC 回收（claim 中）；客户端依据 `details.missing` 列表补传后重试提交 |
+| `410` | `cursor_expired` | `after_cursor` 早于 changelog 180 天保留窗口；客户端全量重同步 |
+| `410` | `vault_deleted` | Vault 已删除（协调器墓碑）；客户端停止对该 Vault 的一切同步 |
 | `413` | `quota_exceeded` | 账号总密文占用超出 `quota_bytes`；客户端暂停上传并提示用户清理历史版本（预留双重计数窗口可能误报，见 4.2，可稍后重试） |
 | `429` | `rate_limited` | 触发接口限流；客户端严格按响应头 `Retry-After`（秒）等待后重试 |
 | `500` | `internal_error` | 服务端内部错误（数据库、R2/DO 故障、密钥未配置等）；客户端退避重试，不要据此清除登录态 |
@@ -422,7 +424,7 @@
 ```
 > `op` 枚举为 `upsert` / `delete` / `restore`。`delete` 载荷为删除前文件快照（`encrypted_path`/`path_hash`/`encrypted_meta`/`ciphertext_bytes` 为删除前的值），`chunks` 固定为 `[]`，`deleted_at` 为删除变更时间。
 > `latest_cursor` 返回服务端真实最新游标：若客户端 `after_cursor` 大于它，说明游标超前（Vault 重建等分叉场景），客户端应做全量重同步。
-> changelog 不做清理且每条带完整元数据快照。版本被 purge/coalesce 后，迟到客户端仍能从 changelog 拿到元数据与 chunk hash，但对应 blob 可能已被 GC；下载不到的块只能放弃该历史版本（当前版本不受影响）。
+> changelog 每条带完整元数据快照，保留 180 天；超过保留窗口的条目被删除，`after_cursor` 落后于保留窗口的客户端收到 `410 cursor_expired`，必须全量重同步。版本被 purge（含自动保留清理与 `deleted_only`）后，对应 changelog 快照的 `encrypted_path`/`path_hash`/`encrypted_meta`/`chunks` 被擦除（返回空值），只保留 `file_id`/`op`/`revision`/`deleted_at` 供迟到客户端应用变更；被 coalesce 的版本快照保留到保留窗口过期。下载租约只对仍被现存版本引用、或仍在 120 秒宽限期内的待提交密文块发放；已 purge 且过宽限期的 hash 不能再租约保活。
 
 ---
 

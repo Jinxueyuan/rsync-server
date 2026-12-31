@@ -295,6 +295,17 @@ def main():
     expect(status == 200 and len(tombstones) == 1 and tombstones[0]["revision"] == 2
            and tombstones[0]["deleted_at"] is not None,
            "delete tombstone survives deleted_only purge in changes feed")
+    expect(tombstones[0]["encrypted_path"] == "" and tombstones[0]["chunks"] == [],
+           "purge scrubs changelog snapshot contents")
+
+    # Regression: a client-supplied X-Session-Device-Id header must not
+    # override the gateway stamp; claiming another device is 403.
+    spoof_device = "dev_" + ulid()
+    status, body, _ = request("POST", f"/vaults/{vid}/commits",
+        {"device_id": spoof_device, "mutations": [
+            {"op": "delete", "file_id": gone_file, "base_revision": 2}]},
+        token=access, headers={"X-Session-Device-Id": spoof_device})
+    expect(status == 403, "spoofed device header rejected")
 
     # Batch commit: sequential mutations in one request must observe each
     # other (create + update same file, delete + recreate same path).
@@ -318,6 +329,11 @@ def main():
     # Delete vault.
     status, body, _ = request("DELETE", f"/vaults/{vid}", token=access)
     expect(status == 202, "vault delete accepted 202")
+    status, body, _ = request("POST", f"/vaults/{vid}/commits",
+        {"device_id": device_id, "mutations": [
+            {"op": "delete", "file_id": other_file, "base_revision": 1}]},
+        token=access)
+    expect(status in (404, 410), "commit after vault delete rejected")
 
     # Logout.
     status, body, _ = request("POST", "/auth/logout", {}, token=access)

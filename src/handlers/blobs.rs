@@ -81,7 +81,32 @@ pub(super) async fn upload_blob(
 
     if let Some(existing) = bucket.head(&key).await? {
         let size = existing.size() as i64;
-        if size == size_bytes {
+        // Only skip the quota reservation when the DO already has this blob
+        // registered (and therefore counted). An unregistered R2 object
+        // (put succeeded, register failed earlier) must go through the
+        // reservation path below instead of becoming free storage.
+        let registered = if size == size_bytes {
+            let mut resp = do_internal_json(
+                env,
+                vault_id,
+                Method::Post,
+                "/blobs/missing",
+                Some(&json!({ "hashes": [hash] })),
+            )
+            .await?;
+            if resp.status_code() < 400 {
+                let body = resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
+                body.get("missing")
+                    .and_then(|m| m.as_array())
+                    .map(|m| m.is_empty())
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if size == size_bytes && registered {
             let resp = do_internal_json(
                 env,
                 vault_id,
@@ -120,7 +145,7 @@ pub(super) async fn upload_blob(
     let reserved = db_run(&db, "INSERT INTO quota_reservations (id, user_id, vault_id, hash, bytes, expires_at, created_at) \
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 \
              WHERE (SELECT COALESCE(SUM(used_bytes), 0) FROM vaults \
-                    WHERE user_id = ?2 AND deleted_at IS NULL) \
+                    WHERE user_id = ?2) \
                  + (SELECT COALESCE(SUM(bytes), 0) FROM quota_reservations \
                     WHERE user_id = ?2 AND expires_at > ?7) \
                  + ?5 <= ?8", &[
@@ -141,7 +166,12 @@ pub(super) async fn upload_blob(
         .unwrap_or(0)
         > 0;
     if !reserved_ok {
-        let used_row = db_first::<UsedRow>(&db, "SELECT COALESCE(SUM(used_bytes), 0) AS used FROM vaults WHERE user_id = ?1 AND deleted_at IS NULL", &[js(&auth.user_id)]).await?;
+        let used_row = db_first::<UsedRow>(
+            &db,
+            "SELECT COALESCE(SUM(used_bytes), 0) AS used FROM vaults WHERE user_id = ?1",
+            &[js(&auth.user_id)],
+        )
+        .await?;
         log_event("quota_exceeded", json!({ "vault_id": vault_id }));
         return Err(ApiError::quota_exceeded(
             auth.quota_bytes,

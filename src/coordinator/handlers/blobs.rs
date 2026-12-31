@@ -115,6 +115,18 @@ impl SyncCoordinator {
                     "blob is being garbage-collected; retry download",
                 ))
             }
+            // Leases are for referenced blobs, plus pending uploads still
+            // inside their orphan grace window. A purged blob whose grace
+            // has passed cannot be kept alive by re-leasing its hash from
+            // an old changelog snapshot.
+            Some(b)
+                if b.ref_count <= 0
+                    && b.orphaned_at
+                        .map(|t| t <= now - ORPHAN_GRACE_MS)
+                        .unwrap_or(true) =>
+            {
+                return Err(ApiError::not_found("ciphertext blob not found"))
+            }
             Some(_) => {}
         }
         sql_exec(
@@ -137,6 +149,7 @@ impl SyncCoordinator {
         let sql = storage.sql();
         let old = now - ORPHAN_GRACE_MS;
         let done = storage.transaction_sync(|| {
+            kv_set(&sql, "vault_deleted", "1")?;
             sql_exec(
                 &sql,
                 "UPDATE blobs SET ref_count = 0, orphaned_at = ?, deleting_at = NULL WHERE ref_count > 0 OR orphaned_at IS NULL OR deleting_at IS NOT NULL",

@@ -261,11 +261,28 @@ pub(super) fn purge_apply(
             "DELETE FROM file_versions WHERE version_id = ?",
             vec![sv_s(&v.version_id)],
         )?;
+        // Scrub the changelog snapshot too: purge must not leave the
+        // encrypted path/meta/chunk hashes recoverable via /changes.
+        // file_id/op/revision stay so late clients still apply the change.
+        sql_exec(
+            sql,
+            "UPDATE changelog SET encrypted_path = NULL, path_hash = NULL, \
+             encrypted_meta = NULL, ciphertext_bytes = NULL, chunks_json = NULL \
+             WHERE version_id = ?",
+            vec![sv_s(&v.version_id)],
+        )?;
     }
     for file_id in deleted_file_ids {
         sql_exec(
             sql,
             "DELETE FROM files WHERE file_id = ? AND deleted_at IS NOT NULL",
+            vec![sv_s(file_id)],
+        )?;
+        sql_exec(
+            sql,
+            "UPDATE changelog SET encrypted_path = NULL, path_hash = NULL, \
+             encrypted_meta = NULL, ciphertext_bytes = NULL, chunks_json = NULL \
+             WHERE file_id = ?",
             vec![sv_s(file_id)],
         )?;
     }

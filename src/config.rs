@@ -50,6 +50,9 @@ pub const QUOTA_RESERVATION_TTL_MS: i64 = 120_000;
 pub const DOWNLOAD_LEASE_TTL_SECONDS: i64 = 180;
 /// Retention pruning runs at most this often per vault.
 pub const RETENTION_CHECK_INTERVAL_MS: i64 = 3_600_000;
+/// Changelog snapshots older than this are dropped; clients whose cursor
+/// falls behind the retained window must full-resync (410 cursor_expired).
+pub const CHANGELOG_RETENTION_MS: i64 = 180 * 86_400_000;
 
 // Env-overridable defaults (wrangler vars):
 /// DEFAULT_RETENTION_DAYS

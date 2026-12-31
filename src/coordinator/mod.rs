@@ -177,6 +177,7 @@ struct BlobRow {
     hash: String,
     size_bytes: i64,
     ref_count: i64,
+    orphaned_at: Option<i64>,
     deleting_at: Option<i64>,
     #[allow(dead_code)]
     created_at: i64,
@@ -262,6 +263,9 @@ impl DurableObject for SyncCoordinator {
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
             if now >= due {
+                let gen_before = kv_get(&sql, "stats_gen")?
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
                 let _ = recompute_stats(&sql, now, false);
                 if let Err(e) = flush_stats_to_d1(&self.env, &vault_id, &sql).await {
                     console_error!("stats flush failed: {e}");
@@ -272,7 +276,17 @@ impl DurableObject for SyncCoordinator {
                     let current_due = kv_get(&sql, "stats_due")?
                         .and_then(|s| s.parse::<i64>().ok())
                         .unwrap_or(0);
-                    if current_due > due {
+                    let gen_after = kv_get(&sql, "stats_gen")?
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    if gen_after != gen_before {
+                        // A write landed during recompute/flush and is not
+                        // in the flushed numbers; keep dirty and flush again.
+                        // schedule_stats_flush may return a past due under
+                        // the max-wait clamp, so floor the wakeup.
+                        let wake = schedule_stats_flush(&sql, now_ms()).max(now + 1000);
+                        next = Some(next.map(|t| t.min(wake)).unwrap_or(wake));
+                    } else if current_due > due {
                         next = Some(next.map(|t| t.min(current_due)).unwrap_or(current_due));
                     } else {
                         sql_exec(
@@ -445,6 +459,42 @@ impl DurableObject for SyncCoordinator {
             next = Some(next.map(|t| t.min(wake)).unwrap_or(wake));
         }
 
+        // Changelog retention: drop snapshots older than the window.
+        // Clients behind the window get 410 cursor_expired and full-resync.
+        let _ = sql_exec(
+            &sql,
+            "DELETE FROM changelog WHERE created_at < ? AND cursor < (SELECT COALESCE(MAX(cursor), 0) FROM changelog)",
+            vec![sv_i(now - CHANGELOG_RETENTION_MS)],
+        );
+
+        // Handlers running during this alarm's awaits may have set an
+        // earlier wakeup (stats flush, GC) that the final set/delete below
+        // would clobber. Re-read current state and merge.
+        let dirty_now = scalar_i64(
+            &sql,
+            "SELECT stats_dirty AS v FROM vault_meta WHERE id = 1",
+            vec![],
+        )
+        .unwrap_or(0);
+        if dirty_now != 0 {
+            let due = kv_get(&sql, "stats_due")?
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            let wake = if due > now { due } else { now + 1000 };
+            next = Some(next.map(|t| t.min(wake)).unwrap_or(wake));
+        }
+        let earliest_orphan = scalar_i64(
+            &sql,
+            "SELECT COALESCE(MIN(orphaned_at), 0) AS v FROM blobs \
+             WHERE ref_count = 0 AND orphaned_at IS NOT NULL AND deleting_at IS NULL",
+            vec![],
+        )
+        .unwrap_or(0);
+        if earliest_orphan > 0 {
+            let wake = (earliest_orphan + ORPHAN_GRACE_MS).max(now + 1000);
+            next = Some(next.map(|t| t.min(wake)).unwrap_or(wake));
+        }
+
         match next {
             Some(t) => {
                 let delay = (t - now).max(0) as u64;
@@ -594,14 +644,15 @@ impl DurableObject for SyncCoordinator {
 /// commit/restore bodies must claim the same device (no spoofed attribution
 /// or broadcast exclusion).
 fn check_session_device(req: &Request, claimed: &str) -> ApiResult<()> {
-    if let Some(session_device) = req.headers().get("X-Session-Device-Id").ok().flatten() {
-        if session_device != claimed {
-            return Err(ApiError::forbidden(
-                "device_id does not match the authenticated session",
-            ));
-        }
+    // Fail closed: the gateway stamps this header from the authenticated
+    // session on every forwarded request; a missing stamp means the request
+    // did not come through the gateway and must not be trusted.
+    match req.headers().get("X-Session-Device-Id").ok().flatten() {
+        Some(session_device) if session_device == claimed => Ok(()),
+        _ => Err(ApiError::forbidden(
+            "device_id does not match the authenticated session",
+        )),
     }
-    Ok(())
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -621,12 +672,31 @@ impl SyncCoordinator {
         let path = req.path();
         let (vault_id, tail) =
             Self::parse_vault_path(&path).ok_or_else(|| ApiError::not_found("route not found"))?;
-        if self.vault_id.borrow().as_deref() != Some(vault_id.as_str()) {
+        {
             let sql = self.state.storage().sql();
-            if kv_get(&sql, "vault_id").ok().flatten().as_deref() != Some(vault_id.as_str()) {
-                let _ = kv_set(&sql, "vault_id", &vault_id);
+            match kv_get(&sql, "vault_id").ok().flatten() {
+                // A DO is bound to exactly one vault for life; never rebind.
+                // A mismatched path means a routing bug or a forged internal
+                // request, and rebinding would cross-contaminate vaults.
+                Some(bound) if bound != vault_id => {
+                    return Err(ApiError::not_found("route not found"));
+                }
+                Some(_) => {}
+                None => {
+                    let _ = kv_set(&sql, "vault_id", &vault_id);
+                }
             }
             *self.vault_id.borrow_mut() = Some(vault_id.clone());
+            // Deleted vaults stay tombstoned: in-flight requests that were
+            // authenticated before deletion must not resurrect data.
+            let tombstoned = kv_get(&sql, "vault_deleted").ok().flatten().as_deref() == Some("1");
+            if tombstoned && tail != ["_internal", "vault-delete"] {
+                return Err(ApiError::new(
+                    410,
+                    "vault_deleted",
+                    "vault has been deleted",
+                ));
+            }
         }
         let method = req.method().clone();
         let tail_refs: Vec<&str> = tail.iter().map(|s| s.as_str()).collect();

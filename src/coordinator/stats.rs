@@ -70,6 +70,15 @@ pub(super) fn mark_stats_dirty(sql: &SqlStorage, now: i64) -> Result<()> {
         "UPDATE vault_meta SET stats_dirty = 1, last_synced_at = ? WHERE id = 1",
         vec![sv_i(now)],
     )?;
+    // Generation counter: alarm() only clears dirty when no write landed
+    // during its recompute+flush, otherwise the newer blob would be
+    // permanently missing from used_bytes.
+    let gen = kv_get(sql, "stats_gen")
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let _ = kv_set(sql, "stats_gen", &(gen + 1).to_string());
     Ok(())
 }
 
@@ -134,7 +143,7 @@ pub(super) async fn flush_stats_to_d1(env: &Env, vault_id: &str, sql: &SqlStorag
         "UPDATE vaults SET used_bytes = ?1, current_bytes = ?2, history_bytes = ?3, \
          reclaiming_bytes = ?4, file_count = ?5, version_count = ?6, \
          last_synced_at = COALESCE(?7, last_synced_at) \
-         WHERE id = ?8 AND deleted_at IS NULL",
+         WHERE id = ?8",
     )
     .bind(&[
         ji(meta.used_bytes),

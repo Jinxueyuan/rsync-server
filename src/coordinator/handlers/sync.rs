@@ -142,6 +142,21 @@ impl SyncCoordinator {
         }
         let sql = self.state.storage().sql();
         let latest = latest_cursor(&sql);
+        if after_cursor > 0 {
+            let min_cursor = scalar_i64(
+                &sql,
+                "SELECT COALESCE(MIN(cursor), 0) AS v FROM changelog",
+                vec![],
+            )
+            .unwrap_or(0);
+            if min_cursor > 0 && after_cursor < min_cursor - 1 {
+                return Err(ApiError::new(
+                    410,
+                    "cursor_expired",
+                    "cursor is older than the retained changelog window; full resync required",
+                ));
+            }
+        }
         #[derive(Deserialize)]
         struct ChangeRow {
             cursor: i64,
