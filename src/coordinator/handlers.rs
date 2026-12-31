@@ -207,7 +207,7 @@ impl SyncCoordinator {
         vault_id: &str,
     ) -> ApiResult<Response> {
         // 50 mutations x up to 65536 chunk hashes needs a larger cap.
-        let body: CommitRequest = parse_json_body_limited(&mut req, 16 * 1024 * 1024).await?;
+        let body: CommitRequest = parse_json_body_limited(&mut req, MAX_COMMIT_BODY_BYTES).await?;
         if !validate_id(&body.device_id, "dev") {
             return Err(ApiError::bad_request("device_id must be dev_<ULID>"));
         }
@@ -632,7 +632,7 @@ impl SyncCoordinator {
             return Err(ApiError::bad_request("invalid sha256 hash"));
         }
         let body: BlobRegisterRequest = parse_json_body(&mut req).await?;
-        if body.size_bytes < 0 || body.size_bytes as usize > DEFAULT_CHUNK_LIMIT {
+        if body.size_bytes < 0 || body.size_bytes as usize > MAX_CHUNK_BYTES {
             return Err(ApiError::bad_request("invalid blob size_bytes"));
         }
         let now = now_ms();

@@ -88,7 +88,9 @@ pub(super) fn schedule_stats_flush(sql: &SqlStorage, now: i64) -> i64 {
             now
         }
     };
-    let due = (now + 5000).min(first + 30_000).max(now);
+    let due = (now + STATS_FLUSH_DEBOUNCE_MS)
+        .min(first + STATS_FLUSH_MAX_WAIT_MS)
+        .max(now);
     let _ = kv_set(sql, "stats_due", &due.to_string());
     due
 }

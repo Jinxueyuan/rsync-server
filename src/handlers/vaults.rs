@@ -320,10 +320,14 @@ pub(super) async fn create_vault(mut req: Request, env: &Env) -> ApiResult<Respo
     }
     let retention_days = body
         .retention_days
-        .unwrap_or_else(|| env_i64(env, "DEFAULT_RETENTION_DAYS", 30));
-    let max_versions = body
-        .max_versions
-        .unwrap_or_else(|| env_i64(env, "DEFAULT_MAX_VERSIONS_PER_FILE", 30));
+        .unwrap_or_else(|| env_i64(env, "DEFAULT_RETENTION_DAYS", DEFAULT_RETENTION_DAYS));
+    let max_versions = body.max_versions.unwrap_or_else(|| {
+        env_i64(
+            env,
+            "DEFAULT_MAX_VERSIONS_PER_FILE",
+            DEFAULT_MAX_VERSIONS_PER_FILE,
+        )
+    });
     if !(1..=3650).contains(&retention_days) {
         return Err(ApiError::bad_request(
             "retention_days must be between 1 and 3650",
@@ -531,8 +535,12 @@ pub(super) async fn issue_sync_token(
     vault_id: &str,
 ) -> ApiResult<Response> {
     let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
-    let ttl = env_i64(env, "SYNC_TOKEN_TTL_SECONDS", 120);
-    let socket_auth = env_i64(env, "SOCKET_AUTH_SECONDS", 900);
+    let ttl = env_i64(
+        env,
+        "SYNC_TOKEN_TTL_SECONDS",
+        DEFAULT_SYNC_TOKEN_TTL_SECONDS,
+    );
+    let socket_auth = env_i64(env, "SOCKET_AUTH_SECONDS", DEFAULT_SOCKET_AUTH_SECONDS);
     let now = now();
     let claims = Claims {
         sub: auth.user_id.clone(),

@@ -1,3 +1,5 @@
+use crate::config::PBKDF2_ITERATIONS;
+pub use crate::config::{ACCESS_TTL_SECONDS, REFRESH_TTL_SECONDS};
 use crate::error::{ApiError, ApiResult};
 use crate::util::*;
 use hmac::{Hmac, Mac};
@@ -7,10 +9,6 @@ use worker::wasm_bindgen::JsValue;
 use worker::*;
 
 type HmacSha256 = Hmac<Sha256>;
-
-pub const ACCESS_TTL_SECONDS: i64 = 900;
-pub const REFRESH_TTL_SECONDS: i64 = 30 * 24 * 3600;
-pub const PBKDF2_ITERATIONS: u32 = 100_000;
 
 pub fn env_str(env: &Env, key: &str, default: &str) -> String {
     env.var(key)

@@ -1,4 +1,5 @@
 use crate::auth::*;
+use crate::config::*;
 use crate::error::{empty_response, json_response, ApiError, ApiResult};
 use crate::models::*;
 use crate::util::*;
@@ -15,8 +16,6 @@ use auth::*;
 use blobs::*;
 use vaults::*;
 
-const DEFAULT_QUOTA_BYTES: i64 = 10 * 1024 * 1024 * 1024;
-const MAX_CHUNK_BYTES: usize = 2_097_193;
 /// Well-formed PBKDF2 hash of a random non-password, used to equalize login
 /// timing for unregistered emails.
 const DUMMY_PASSWORD_HASH: &str =
@@ -33,9 +32,6 @@ fn ji(v: i64) -> JsValue {
 fn now() -> i64 {
     now_ms()
 }
-
-const MAX_JSON_BODY_BYTES: usize = 256 * 1024;
-const MAX_OPTIONAL_BODY_BYTES: usize = 16 * 1024;
 
 async fn parse_body<T: for<'de> Deserialize<'de>>(req: &mut Request) -> ApiResult<T> {
     let text = req

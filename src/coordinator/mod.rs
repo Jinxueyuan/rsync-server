@@ -1,4 +1,5 @@
 use crate::auth::{jwt_secret, verify_jwt};
+use crate::config::*;
 use crate::error::{json_response, ApiError, ApiResult};
 use crate::models::*;
 use crate::util::*;
@@ -22,14 +23,6 @@ use stats::*;
 
 const HEARTBEAT_REQUEST: &str = "{\"type\":\"heartbeat\",\"requestId\":\"heartbeat\"}";
 const HEARTBEAT_RESPONSE: &str = "{\"type\":\"heartbeat_ack\",\"requestId\":\"heartbeat\"}";
-const REAUTH_AFTER_MS: i64 = 840_000;
-const DEFAULT_CHUNK_LIMIT: usize = 2_097_193;
-const COALESCE_WINDOW_MS: i64 = 300_000;
-const ORPHAN_GRACE_MS: i64 = 120_000;
-const GC_BATCH_LIMIT: i64 = 100;
-/// A GC claim older than this is assumed abandoned (DO evicted mid-delete)
-/// and may be re-claimed by a later alarm.
-const GC_CLAIM_STALE_MS: i64 = 600_000;
 
 fn js(s: &str) -> JsValue {
     JsValue::from_str(s)
@@ -420,7 +413,7 @@ impl DurableObject for SyncCoordinator {
             let last = kv_get(&sql, "last_retention_check")?
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
-            let wake = (last + 3_600_000).max(now + 60_000);
+            let wake = (last + RETENTION_CHECK_INTERVAL_MS).max(now + 60_000);
             next = Some(next.map(|t| t.min(wake)).unwrap_or(wake));
         }
 

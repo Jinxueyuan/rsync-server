@@ -11,7 +11,7 @@ impl SyncCoordinator {
         let last = kv_get(sql, "last_retention_check")?
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
-        if now - last < 3_600_000 {
+        if now - last < RETENTION_CHECK_INTERVAL_MS {
             return Ok(false);
         }
         let db = self.env.d1("DB")?;

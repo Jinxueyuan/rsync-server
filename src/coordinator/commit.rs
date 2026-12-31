@@ -3,7 +3,7 @@ use super::*;
 pub(super) async fn parse_json_body<T: for<'de> Deserialize<'de>>(
     req: &mut Request,
 ) -> ApiResult<T> {
-    parse_json_body_limited(req, 64 * 1024).await
+    parse_json_body_limited(req, MAX_DO_BODY_BYTES).await
 }
 
 pub(super) async fn parse_json_body_limited<T: for<'de> Deserialize<'de>>(
@@ -117,6 +117,337 @@ pub(super) fn acquire_chunks(sql: &SqlStorage, chunks: &[String]) -> Result<()> 
     Ok(())
 }
 
+/// A version row about to be inserted, shared by upsert/delete/restore.
+struct NewVersion<'a> {
+    version_id: &'a str,
+    file_id: &'a str,
+    revision: i64,
+    encrypted_path: &'a str,
+    path_hash: &'a str,
+    encrypted_meta: &'a str,
+    ciphertext_bytes: i64,
+    chunks_json: &'a str,
+    device_id: &'a str,
+    is_deleted: i64,
+    now: i64,
+}
+
+impl NewVersion<'_> {
+    fn insert(&self, sql: &SqlStorage) -> ApiResult<()> {
+        sql_exec(
+            sql,
+            "INSERT INTO file_versions (version_id, file_id, revision, encrypted_path, path_hash, \
+             encrypted_meta, ciphertext_bytes, chunks_json, device_id, is_deleted, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                sv_s(self.version_id),
+                sv_s(self.file_id),
+                sv_i(self.revision),
+                sv_s(self.encrypted_path),
+                sv_s(self.path_hash),
+                sv_s(self.encrypted_meta),
+                sv_i(self.ciphertext_bytes),
+                sv_s(self.chunks_json),
+                sv_s(self.device_id),
+                sv_i(self.is_deleted),
+                sv_i(self.now),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Append the changelog entry (with snapshot columns so tombstones
+    /// survive history purge) and return its cursor.
+    fn insert_changelog(&self, sql: &SqlStorage, op: &str) -> ApiResult<i64> {
+        sql_exec(
+            sql,
+            "INSERT INTO changelog (file_id, version_id, op, revision, encrypted_path, path_hash, \
+             encrypted_meta, ciphertext_bytes, chunks_json, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                sv_s(self.file_id),
+                sv_s(self.version_id),
+                sv_s(op),
+                sv_i(self.revision),
+                sv_s(self.encrypted_path),
+                sv_s(self.path_hash),
+                sv_s(self.encrypted_meta),
+                sv_i(self.ciphertext_bytes),
+                sv_s(self.chunks_json),
+                sv_i(self.now),
+            ],
+        )?;
+        Ok(scalar_i64(sql, "SELECT last_insert_rowid() AS v", vec![])?)
+    }
+}
+
+fn load_file(sql: &SqlStorage, file_id: &str) -> ApiResult<Option<FileRow>> {
+    Ok(sql_one::<FileRow>(
+        sql,
+        "SELECT file_id, encrypted_path, path_hash, encrypted_meta, current_version_id, \
+         revision, ciphertext_bytes FROM files WHERE file_id = ?",
+        vec![sv_s(file_id)],
+    )?)
+}
+
+/// Reject when another active file already owns this path_hash.
+fn check_path_conflict(sql: &SqlStorage, path_hash: &str, file_id: &str) -> ApiResult<()> {
+    let conflict = sql_one::<FileIdRow>(
+        sql,
+        "SELECT file_id FROM files WHERE path_hash = ? AND deleted_at IS NULL AND file_id != ?",
+        vec![sv_s(path_hash), sv_s(file_id)],
+    )?;
+    if let Some(c) = conflict {
+        return Err(ApiError::path_conflict(
+            "path_hash is already used by an active file",
+            json!({ "path_hash": path_hash, "conflicting_file_id": c.file_id }),
+        ));
+    }
+    Ok(())
+}
+
+struct UpsertFields<'a> {
+    encrypted_path: &'a str,
+    path_hash: &'a str,
+    encrypted_meta: &'a str,
+    chunks: Vec<String>,
+    ciphertext_bytes: i64,
+}
+
+/// Validate an upsert mutation's fields and input bounds. Metadata and chunk
+/// lists are stored in DO SQLite and are not counted against the blob quota,
+/// so they need explicit caps.
+fn validate_upsert(m: &CommitMutation) -> ApiResult<UpsertFields<'_>> {
+    let encrypted_path = m
+        .encrypted_path
+        .as_deref()
+        .ok_or_else(|| ApiError::bad_request("encrypted_path is required"))?;
+    let path_hash = m
+        .path_hash
+        .as_deref()
+        .ok_or_else(|| ApiError::bad_request("path_hash is required"))?;
+    let encrypted_meta = m
+        .encrypted_meta
+        .as_deref()
+        .ok_or_else(|| ApiError::bad_request("encrypted_meta is required"))?;
+    let chunks = m
+        .chunks
+        .clone()
+        .ok_or_else(|| ApiError::bad_request("chunks is required"))?;
+    let ciphertext_bytes = m
+        .ciphertext_bytes
+        .ok_or_else(|| ApiError::bad_request("ciphertext_bytes is required"))?;
+    if ciphertext_bytes < 0 {
+        return Err(ApiError::bad_request("ciphertext_bytes must be >= 0"));
+    }
+    if chunks.len() > MAX_CHUNKS_PER_MUTATION {
+        return Err(ApiError::bad_request("too many chunks in one mutation"));
+    }
+    if encrypted_path.len() > MAX_ENCRYPTED_PATH_LEN
+        || encrypted_meta.len() > MAX_ENCRYPTED_META_LEN
+    {
+        return Err(ApiError::bad_request("encrypted metadata too large"));
+    }
+    if ciphertext_bytes > chunks.len() as i64 * MAX_CHUNK_BYTES as i64 {
+        return Err(ApiError::bad_request(
+            "ciphertext_bytes exceeds chunk capacity",
+        ));
+    }
+    validate_b64u_field(encrypted_path, "encrypted_path")?;
+    validate_b64u_field(encrypted_meta, "encrypted_meta")?;
+    if !is_sha256_hex(path_hash) {
+        return Err(ApiError::bad_request(
+            "path_hash must be lowercase sha256 hex",
+        ));
+    }
+    for h in &chunks {
+        if !is_sha256_hex(h) {
+            return Err(ApiError::bad_request(
+                "chunks must contain lowercase sha256 hashes",
+            ));
+        }
+    }
+    Ok(UpsertFields {
+        encrypted_path,
+        path_hash,
+        encrypted_meta,
+        chunks,
+        ciphertext_bytes,
+    })
+}
+
+fn apply_upsert(
+    sql: &SqlStorage,
+    m: &CommitMutation,
+    device_id: &str,
+    now: i64,
+    current_cursor: i64,
+) -> ApiResult<(CommitResultItem, i64)> {
+    let fields = validate_upsert(m)?;
+    let existing = load_file(sql, &m.file_id)?;
+    let current_revision = existing.as_ref().map(|f| f.revision).unwrap_or(0);
+    if existing.is_none() && m.base_revision != 0 {
+        return Err(ApiError::bad_request("new files must use base_revision 0"));
+    }
+    if let Some(f) = &existing {
+        if m.base_revision != f.revision {
+            return Err(ApiError::stale_revision(
+                f.revision,
+                current_cursor,
+                m.base_revision,
+            ));
+        }
+    }
+    check_path_conflict(sql, fields.path_hash, &m.file_id)?;
+
+    // All referenced chunks must have been uploaded.
+    let mut seen = HashSet::new();
+    let unique: Vec<String> = fields
+        .chunks
+        .iter()
+        .filter(|h| seen.insert((*h).clone()))
+        .cloned()
+        .collect();
+    let existing_hashes = existing_blob_hashes(sql, &unique)?;
+    let missing: Vec<String> = unique
+        .into_iter()
+        .filter(|h| !existing_hashes.contains(h))
+        .collect();
+    if !missing.is_empty() {
+        return Err(ApiError::missing_blobs(missing));
+    }
+
+    let new_revision = current_revision + 1;
+    let version_id = new_id("ver");
+    let chunks_json = serde_json::to_string(&fields.chunks)?;
+
+    // Acquire new chunk references first.
+    acquire_chunks(sql, &fields.chunks)?;
+
+    // Coalesce high-frequency updates from the same device within 5 minutes:
+    // drop the superseded version row and release its chunk references.
+    if let Some(f) = &existing {
+        if let Some(old) = sql_one::<VersionRow>(
+            sql,
+            &format!("SELECT {VERSION_COLUMNS} FROM file_versions WHERE version_id = ?"),
+            vec![sv_s(&f.current_version_id)],
+        )? {
+            if old.is_deleted == 0
+                && old.device_id == device_id
+                && now - old.created_at <= COALESCE_WINDOW_MS
+            {
+                sql_exec(
+                    sql,
+                    "DELETE FROM file_versions WHERE version_id = ?",
+                    vec![sv_s(&old.version_id)],
+                )?;
+                release_chunks(sql, &parse_chunks(&old.chunks_json), now)?;
+            }
+        }
+    }
+
+    let version = NewVersion {
+        version_id: &version_id,
+        file_id: &m.file_id,
+        revision: new_revision,
+        encrypted_path: fields.encrypted_path,
+        path_hash: fields.path_hash,
+        encrypted_meta: fields.encrypted_meta,
+        ciphertext_bytes: fields.ciphertext_bytes,
+        chunks_json: &chunks_json,
+        device_id,
+        is_deleted: 0,
+        now,
+    };
+    version.insert(sql)?;
+    sql_exec(
+        sql,
+        "INSERT INTO files (file_id, encrypted_path, path_hash, encrypted_meta, \
+         current_version_id, revision, ciphertext_bytes, deleted_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?) \
+         ON CONFLICT(file_id) DO UPDATE SET encrypted_path = excluded.encrypted_path, \
+         path_hash = excluded.path_hash, encrypted_meta = excluded.encrypted_meta, \
+         current_version_id = excluded.current_version_id, revision = excluded.revision, \
+         ciphertext_bytes = excluded.ciphertext_bytes, deleted_at = NULL, \
+         updated_at = excluded.updated_at",
+        vec![
+            sv_s(&m.file_id),
+            sv_s(fields.encrypted_path),
+            sv_s(fields.path_hash),
+            sv_s(fields.encrypted_meta),
+            sv_s(&version_id),
+            sv_i(new_revision),
+            sv_i(fields.ciphertext_bytes),
+            sv_i(now),
+        ],
+    )?;
+    let cursor = version.insert_changelog(sql, "upsert")?;
+    Ok((
+        CommitResultItem {
+            file_id: m.file_id.clone(),
+            version_id,
+            revision: new_revision,
+            status: "committed".to_string(),
+        },
+        cursor,
+    ))
+}
+
+fn apply_delete(
+    sql: &SqlStorage,
+    m: &CommitMutation,
+    device_id: &str,
+    now: i64,
+    current_cursor: i64,
+) -> ApiResult<(CommitResultItem, i64)> {
+    let f = load_file(sql, &m.file_id)?.ok_or_else(|| ApiError::not_found("file not found"))?;
+    if m.base_revision != f.revision {
+        return Err(ApiError::stale_revision(
+            f.revision,
+            current_cursor,
+            m.base_revision,
+        ));
+    }
+    let new_revision = f.revision + 1;
+    let version_id = new_id("ver");
+    let version = NewVersion {
+        version_id: &version_id,
+        file_id: &m.file_id,
+        revision: new_revision,
+        encrypted_path: &f.encrypted_path,
+        path_hash: &f.path_hash,
+        encrypted_meta: &f.encrypted_meta,
+        ciphertext_bytes: f.ciphertext_bytes,
+        chunks_json: "[]",
+        device_id,
+        is_deleted: 1,
+        now,
+    };
+    version.insert(sql)?;
+    sql_exec(
+        sql,
+        "UPDATE files SET deleted_at = ?, current_version_id = ?, revision = ?, updated_at = ? \
+         WHERE file_id = ?",
+        vec![
+            sv_i(now),
+            sv_s(&version_id),
+            sv_i(new_revision),
+            sv_i(now),
+            sv_s(&m.file_id),
+        ],
+    )?;
+    let cursor = version.insert_changelog(sql, "delete")?;
+    Ok((
+        CommitResultItem {
+            file_id: m.file_id.clone(),
+            version_id,
+            revision: new_revision,
+            status: "deleted".to_string(),
+        },
+        cursor,
+    ))
+}
+
 pub(super) fn commit_tx(
     sql: &SqlStorage,
     body: &CommitRequest,
@@ -125,9 +456,7 @@ pub(super) fn commit_tx(
     results: &mut Vec<CommitResultItem>,
     cursor_cell: Rc<Cell<i64>>,
 ) -> ApiResult<()> {
-    let map_sql = |e: Error| ApiError::internal(format!("sqlite error: {e}"));
     let current_cursor = latest_cursor(sql);
-
     for m in &body.mutations {
         if !validate_id(&m.file_id, "fil") {
             return Err(ApiError::bad_request("invalid file_id"));
@@ -135,302 +464,19 @@ pub(super) fn commit_tx(
         if m.base_revision < 0 {
             return Err(ApiError::bad_request("base_revision must be >= 0"));
         }
-        match m.op.as_str() {
-            "upsert" => {
-                let encrypted_path = m
-                    .encrypted_path
-                    .as_ref()
-                    .ok_or_else(|| ApiError::bad_request("encrypted_path is required"))?;
-                let path_hash = m
-                    .path_hash
-                    .as_ref()
-                    .ok_or_else(|| ApiError::bad_request("path_hash is required"))?;
-                let encrypted_meta = m
-                    .encrypted_meta
-                    .as_ref()
-                    .ok_or_else(|| ApiError::bad_request("encrypted_meta is required"))?;
-                let chunks = m
-                    .chunks
-                    .clone()
-                    .ok_or_else(|| ApiError::bad_request("chunks is required"))?;
-                let ciphertext_bytes = m
-                    .ciphertext_bytes
-                    .ok_or_else(|| ApiError::bad_request("ciphertext_bytes is required"))?;
-                if ciphertext_bytes < 0 {
-                    return Err(ApiError::bad_request("ciphertext_bytes must be >= 0"));
-                }
-                // Input bounds: metadata and chunk lists are stored in DO
-                // SQLite and are not counted against the blob quota.
-                if chunks.len() > 65_536 {
-                    return Err(ApiError::bad_request("too many chunks in one mutation"));
-                }
-                if encrypted_path.len() > 8192 || encrypted_meta.len() > 65_536 {
-                    return Err(ApiError::bad_request("encrypted metadata too large"));
-                }
-                if ciphertext_bytes > chunks.len() as i64 * DEFAULT_CHUNK_LIMIT as i64 {
-                    return Err(ApiError::bad_request(
-                        "ciphertext_bytes exceeds chunk capacity",
-                    ));
-                }
-                validate_b64u_field(encrypted_path, "encrypted_path")?;
-                validate_b64u_field(encrypted_meta, "encrypted_meta")?;
-                if !is_sha256_hex(path_hash) {
-                    return Err(ApiError::bad_request(
-                        "path_hash must be lowercase sha256 hex",
-                    ));
-                }
-                for h in &chunks {
-                    if !is_sha256_hex(h) {
-                        return Err(ApiError::bad_request(
-                            "chunks must contain lowercase sha256 hashes",
-                        ));
-                    }
-                }
-
-                let existing = sql_one::<FileRow>(
-                    sql,
-                    "SELECT file_id, encrypted_path, path_hash, encrypted_meta, current_version_id, \
-                     revision, ciphertext_bytes, deleted_at, updated_at FROM files WHERE file_id = ?",
-                    vec![sv_s(&m.file_id)],
-                )
-                .map_err(map_sql)?;
-                let is_new = existing.is_none();
-                let current_revision = existing.as_ref().map(|f| f.revision).unwrap_or(0);
-                if is_new && m.base_revision != 0 {
-                    return Err(ApiError::bad_request("new files must use base_revision 0"));
-                }
-                if let Some(f) = &existing {
-                    if m.base_revision != f.revision {
-                        return Err(ApiError::stale_revision(
-                            f.revision,
-                            current_cursor,
-                            m.base_revision,
-                        ));
-                    }
-                }
-
-                // Active path uniqueness check.
-                let conflict = sql_one::<FileIdRow>(
-                    sql,
-                    "SELECT file_id FROM files WHERE path_hash = ? AND deleted_at IS NULL AND file_id != ?",
-                    vec![sv_s(path_hash), sv_s(&m.file_id)],
-                )
-                .map_err(map_sql)?;
-                if let Some(c) = conflict {
-                    return Err(ApiError::path_conflict(
-                        "path_hash is already used by an active file",
-                        json!({ "path_hash": path_hash, "conflicting_file_id": c.file_id }),
-                    ));
-                }
-
-                // All referenced chunks must have been uploaded.
-                let mut seen = HashSet::new();
-                let unique: Vec<String> = chunks
-                    .iter()
-                    .filter(|h| seen.insert((*h).clone()))
-                    .cloned()
-                    .collect();
-                let existing_hashes = existing_blob_hashes(sql, &unique).map_err(map_sql)?;
-                let missing: Vec<String> = unique
-                    .into_iter()
-                    .filter(|h| !existing_hashes.contains(h))
-                    .collect();
-                if !missing.is_empty() {
-                    return Err(ApiError::missing_blobs(missing));
-                }
-
-                let new_revision = current_revision + 1;
-                let version_id = new_id("ver");
-                let chunks_json = serde_json::to_string(&chunks)?;
-
-                // Acquire new chunk references first.
-                acquire_chunks(sql, &chunks).map_err(map_sql)?;
-
-                // Coalesce high frequency updates from the same device within 5 minutes.
-                if let Some(f) = &existing {
-                    if let Some(old) = sql_one::<VersionRow>(
-                        sql,
-                        &format!(
-                            "SELECT {VERSION_COLUMNS} FROM file_versions WHERE version_id = ?"
-                        ),
-                        vec![sv_s(&f.current_version_id)],
-                    )
-                    .map_err(map_sql)?
-                    {
-                        if old.is_deleted == 0
-                            && old.device_id == device_id
-                            && now - old.created_at <= COALESCE_WINDOW_MS
-                        {
-                            sql_exec(
-                                sql,
-                                "DELETE FROM file_versions WHERE version_id = ?",
-                                vec![sv_s(&old.version_id)],
-                            )
-                            .map_err(map_sql)?;
-                            let old_chunks = parse_chunks(&old.chunks_json);
-                            release_chunks(sql, &old_chunks, now).map_err(map_sql)?;
-                        }
-                    }
-                }
-
-                sql_exec(
-                    sql,
-                    "INSERT INTO file_versions (version_id, file_id, revision, encrypted_path, path_hash, \
-                     encrypted_meta, ciphertext_bytes, chunks_json, device_id, is_deleted, created_at) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
-                    vec![
-                        sv_s(&version_id),
-                        sv_s(&m.file_id),
-                        sv_i(new_revision),
-                        sv_s(encrypted_path),
-                        sv_s(path_hash),
-                        sv_s(encrypted_meta),
-                        sv_i(ciphertext_bytes),
-                        sv_s(&chunks_json),
-                        sv_s(device_id),
-                        sv_i(now),
-                    ],
-                )
-                .map_err(map_sql)?;
-
-                sql_exec(
-                    sql,
-                    "INSERT INTO files (file_id, encrypted_path, path_hash, encrypted_meta, \
-                     current_version_id, revision, ciphertext_bytes, deleted_at, updated_at) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?) \
-                     ON CONFLICT(file_id) DO UPDATE SET encrypted_path = excluded.encrypted_path, \
-                     path_hash = excluded.path_hash, encrypted_meta = excluded.encrypted_meta, \
-                     current_version_id = excluded.current_version_id, revision = excluded.revision, \
-                     ciphertext_bytes = excluded.ciphertext_bytes, deleted_at = NULL, \
-                     updated_at = excluded.updated_at",
-                    vec![
-                        sv_s(&m.file_id),
-                        sv_s(encrypted_path),
-                        sv_s(path_hash),
-                        sv_s(encrypted_meta),
-                        sv_s(&version_id),
-                        sv_i(new_revision),
-                        sv_i(ciphertext_bytes),
-                        sv_i(now),
-                    ],
-                )
-                .map_err(map_sql)?;
-
-                sql_exec(
-                    sql,
-                    "INSERT INTO changelog (file_id, version_id, op, revision, encrypted_path, path_hash, \
-                     encrypted_meta, ciphertext_bytes, chunks_json, created_at) \
-                     VALUES (?, ?, 'upsert', ?, ?, ?, ?, ?, ?, ?)",
-                    vec![
-                        sv_s(&m.file_id),
-                        sv_s(&version_id),
-                        sv_i(new_revision),
-                        sv_s(encrypted_path),
-                        sv_s(path_hash),
-                        sv_s(encrypted_meta),
-                        sv_i(ciphertext_bytes),
-                        sv_s(&chunks_json),
-                        sv_i(now),
-                    ],
-                )
-                .map_err(map_sql)?;
-                let cursor =
-                    scalar_i64(sql, "SELECT last_insert_rowid() AS v", vec![]).map_err(map_sql)?;
-                cursor_cell.set(cursor);
-                results.push(CommitResultItem {
-                    file_id: m.file_id.clone(),
-                    version_id,
-                    revision: new_revision,
-                    status: "committed".to_string(),
-                });
-            }
-            "delete" => {
-                let existing = sql_one::<FileRow>(
-                    sql,
-                    "SELECT file_id, encrypted_path, path_hash, encrypted_meta, current_version_id, \
-                     revision, ciphertext_bytes, deleted_at, updated_at FROM files WHERE file_id = ?",
-                    vec![sv_s(&m.file_id)],
-                )
-                .map_err(map_sql)?;
-                let Some(f) = existing else {
-                    return Err(ApiError::not_found("file not found"));
-                };
-                if m.base_revision != f.revision {
-                    return Err(ApiError::stale_revision(
-                        f.revision,
-                        current_cursor,
-                        m.base_revision,
-                    ));
-                }
-                let new_revision = f.revision + 1;
-                let version_id = new_id("ver");
-                sql_exec(
-                    sql,
-                    "INSERT INTO file_versions (version_id, file_id, revision, encrypted_path, path_hash, \
-                     encrypted_meta, ciphertext_bytes, chunks_json, device_id, is_deleted, created_at) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, 1, ?)",
-                    vec![
-                        sv_s(&version_id),
-                        sv_s(&m.file_id),
-                        sv_i(new_revision),
-                        sv_s(&f.encrypted_path),
-                        sv_s(&f.path_hash),
-                        sv_s(&f.encrypted_meta),
-                        sv_i(f.ciphertext_bytes),
-                        sv_s(device_id),
-                        sv_i(now),
-                    ],
-                )
-                .map_err(map_sql)?;
-                sql_exec(
-                    sql,
-                    "UPDATE files SET deleted_at = ?, current_version_id = ?, revision = ?, updated_at = ? \
-                     WHERE file_id = ?",
-                    vec![
-                        sv_i(now),
-                        sv_s(&version_id),
-                        sv_i(new_revision),
-                        sv_i(now),
-                        sv_s(&m.file_id),
-                    ],
-                )
-                .map_err(map_sql)?;
-                sql_exec(
-                    sql,
-                    "INSERT INTO changelog (file_id, version_id, op, revision, encrypted_path, path_hash, \
-                     encrypted_meta, ciphertext_bytes, chunks_json, created_at) \
-                     VALUES (?, ?, 'delete', ?, ?, ?, ?, ?, '[]', ?)",
-                    vec![
-                        sv_s(&m.file_id),
-                        sv_s(&version_id),
-                        sv_i(new_revision),
-                        sv_s(&f.encrypted_path),
-                        sv_s(&f.path_hash),
-                        sv_s(&f.encrypted_meta),
-                        sv_i(f.ciphertext_bytes),
-                        sv_i(now),
-                    ],
-                )
-                .map_err(map_sql)?;
-                let cursor =
-                    scalar_i64(sql, "SELECT last_insert_rowid() AS v", vec![]).map_err(map_sql)?;
-                cursor_cell.set(cursor);
-                results.push(CommitResultItem {
-                    file_id: m.file_id.clone(),
-                    version_id,
-                    revision: new_revision,
-                    status: "deleted".to_string(),
-                });
-            }
+        let (result, cursor) = match m.op.as_str() {
+            "upsert" => apply_upsert(sql, m, device_id, now, current_cursor)?,
+            "delete" => apply_delete(sql, m, device_id, now, current_cursor)?,
             _ => {
                 return Err(ApiError::bad_request(
                     "mutation op must be upsert or delete",
                 ));
             }
-        }
+        };
+        cursor_cell.set(cursor);
+        results.push(result);
     }
-
-    mark_stats_dirty(sql, now).map_err(map_sql)?;
+    mark_stats_dirty(sql, now)?;
     let _ = schedule_stats_flush(sql, now);
     Ok(())
 }
@@ -445,24 +491,15 @@ pub(super) fn restore_tx(
     body: &RestoreRequest,
     now: i64,
 ) -> ApiResult<RestoreResponse> {
-    let map_sql = |e: Error| ApiError::internal(format!("sqlite error: {e}"));
     let current_cursor = latest_cursor(sql);
-    let file = sql_one::<FileRow>(
-        sql,
-        "SELECT file_id, encrypted_path, path_hash, encrypted_meta, current_version_id, \
-         revision, ciphertext_bytes, deleted_at, updated_at FROM files WHERE file_id = ?",
-        vec![sv_s(file_id)],
-    )
-    .map_err(map_sql)?
-    .ok_or_else(|| ApiError::not_found("file not found"))?;
+    let file = load_file(sql, file_id)?.ok_or_else(|| ApiError::not_found("file not found"))?;
     let target = sql_one::<VersionRow>(
         sql,
         &format!(
             "SELECT {VERSION_COLUMNS} FROM file_versions WHERE version_id = ? AND file_id = ?"
         ),
         vec![sv_s(&body.target_version_id), sv_s(file_id)],
-    )
-    .map_err(map_sql)?
+    )?
     .ok_or_else(|| ApiError::not_found("target version not found"))?;
     if target.is_deleted != 0 {
         return Err(ApiError::bad_request(
@@ -481,42 +518,25 @@ pub(super) fn restore_tx(
             (Some(p), Some(h)) => (p.clone(), h.clone()),
             _ => (target.encrypted_path.clone(), target.path_hash.clone()),
         };
-    let conflict = sql_one::<FileIdRow>(
-        sql,
-        "SELECT file_id FROM files WHERE path_hash = ? AND deleted_at IS NULL AND file_id != ?",
-        vec![sv_s(&new_path_hash), sv_s(file_id)],
-    )
-    .map_err(map_sql)?;
-    if let Some(c) = conflict {
-        return Err(ApiError::path_conflict(
-            "path_hash is already used by an active file",
-            json!({ "path_hash": new_path_hash, "conflicting_file_id": c.file_id }),
-        ));
-    }
-    let chunks = parse_chunks(&target.chunks_json);
-    acquire_chunks(sql, &chunks).map_err(map_sql)?;
+    check_path_conflict(sql, &new_path_hash, file_id)?;
+    acquire_chunks(sql, &parse_chunks(&target.chunks_json))?;
 
     let new_revision = file.revision + 1;
     let new_version_id = new_id("ver");
-    sql_exec(
-        sql,
-        "INSERT INTO file_versions (version_id, file_id, revision, encrypted_path, path_hash, \
-         encrypted_meta, ciphertext_bytes, chunks_json, device_id, is_deleted, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
-        vec![
-            sv_s(&new_version_id),
-            sv_s(file_id),
-            sv_i(new_revision),
-            sv_s(&new_encrypted_path),
-            sv_s(&new_path_hash),
-            sv_s(&target.encrypted_meta),
-            sv_i(target.ciphertext_bytes),
-            sv_s(&target.chunks_json),
-            sv_s(&body.device_id),
-            sv_i(now),
-        ],
-    )
-    .map_err(map_sql)?;
+    let version = NewVersion {
+        version_id: &new_version_id,
+        file_id,
+        revision: new_revision,
+        encrypted_path: &new_encrypted_path,
+        path_hash: &new_path_hash,
+        encrypted_meta: &target.encrypted_meta,
+        ciphertext_bytes: target.ciphertext_bytes,
+        chunks_json: &target.chunks_json,
+        device_id: &body.device_id,
+        is_deleted: 0,
+        now,
+    };
+    version.insert(sql)?;
     sql_exec(
         sql,
         "UPDATE files SET encrypted_path = ?, path_hash = ?, encrypted_meta = ?, \
@@ -532,28 +552,9 @@ pub(super) fn restore_tx(
             sv_i(now),
             sv_s(file_id),
         ],
-    )
-    .map_err(map_sql)?;
-    sql_exec(
-        sql,
-        "INSERT INTO changelog (file_id, version_id, op, revision, encrypted_path, path_hash, \
-         encrypted_meta, ciphertext_bytes, chunks_json, created_at) \
-         VALUES (?, ?, 'restore', ?, ?, ?, ?, ?, ?, ?)",
-        vec![
-            sv_s(file_id),
-            sv_s(&new_version_id),
-            sv_i(new_revision),
-            sv_s(&new_encrypted_path),
-            sv_s(&new_path_hash),
-            sv_s(&target.encrypted_meta),
-            sv_i(target.ciphertext_bytes),
-            sv_s(&target.chunks_json),
-            sv_i(now),
-        ],
-    )
-    .map_err(map_sql)?;
-    let cursor = scalar_i64(sql, "SELECT last_insert_rowid() AS v", vec![]).map_err(map_sql)?;
-    mark_stats_dirty(sql, now).map_err(map_sql)?;
+    )?;
+    let cursor = version.insert_changelog(sql, "restore")?;
+    mark_stats_dirty(sql, now)?;
     let _ = schedule_stats_flush(sql, now);
     Ok(RestoreResponse {
         file_id: file_id.to_string(),

@@ -1,4 +1,5 @@
 mod auth;
+mod config;
 mod coordinator;
 mod error;
 mod handlers;

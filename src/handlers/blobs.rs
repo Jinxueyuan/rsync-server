@@ -126,7 +126,7 @@ pub(super) async fn upload_blob(
             js(vault_id),
             js(hash),
             ji(size_bytes),
-            ji(now + 120_000),
+            ji(now + QUOTA_RESERVATION_TTL_MS),
             ji(now),
             ji(auth.quota_bytes),
         ])
@@ -219,7 +219,7 @@ pub(super) async fn download_blob(
         vault_id,
         Method::Post,
         &format!("/blobs/{}/lease", hash),
-        Some(&json!({ "hash": hash, "ttl_seconds": 180 })),
+        Some(&json!({ "hash": hash, "ttl_seconds": DOWNLOAD_LEASE_TTL_SECONDS })),
     )
     .await?;
     if lease_resp.status_code() >= 400 {

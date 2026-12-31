@@ -1,0 +1,57 @@
+//! Central tuning constants. Values marked env-overridable can be changed
+//! via wrangler vars/secrets without a code change; the rest are protocol
+//! or safety bounds that clients depend on.
+
+/// Access JWT lifetime.
+pub const ACCESS_TTL_SECONDS: i64 = 900;
+/// Refresh token / session lifetime (30 days).
+pub const REFRESH_TTL_SECONDS: i64 = 30 * 24 * 3600;
+/// PBKDF2-HMAC-SHA256 iterations for password hashing. Stored hashes carry
+/// their own iteration count, so raising this only affects new hashes.
+pub const PBKDF2_ITERATIONS: u32 = 100_000;
+
+/// Default account storage quota (10 GiB).
+pub const DEFAULT_QUOTA_BYTES: i64 = 10 * 1024 * 1024 * 1024;
+/// Maximum ciphertext chunk size: 2 MiB plaintext + AEAD overhead.
+pub const MAX_CHUNK_BYTES: usize = 2_097_193;
+/// Maximum chunks referenced by one commit mutation.
+pub const MAX_CHUNKS_PER_MUTATION: usize = 65_536;
+/// Bounds on encrypted metadata stored in DO SQLite (not quota-counted).
+pub const MAX_ENCRYPTED_PATH_LEN: usize = 8192;
+pub const MAX_ENCRYPTED_META_LEN: usize = 65_536;
+/// JSON request body caps.
+pub const MAX_JSON_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_OPTIONAL_BODY_BYTES: usize = 16 * 1024;
+pub const MAX_COMMIT_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DO_BODY_BYTES: usize = 64 * 1024;
+
+/// WebSocket clients must re-authenticate after this long.
+pub const REAUTH_AFTER_MS: i64 = 840_000;
+/// Same-device version coalescing window.
+pub const COALESCE_WINDOW_MS: i64 = 300_000;
+/// Grace period before an unreferenced blob is physically deleted.
+pub const ORPHAN_GRACE_MS: i64 = 120_000;
+/// Blobs deleted per GC alarm batch.
+pub const GC_BATCH_LIMIT: i64 = 100;
+/// A GC claim older than this is assumed abandoned (DO evicted mid-delete)
+/// and may be re-claimed by a later alarm.
+pub const GC_CLAIM_STALE_MS: i64 = 600_000;
+/// Stats flush debounce and its maximum starvation bound.
+pub const STATS_FLUSH_DEBOUNCE_MS: i64 = 5_000;
+pub const STATS_FLUSH_MAX_WAIT_MS: i64 = 30_000;
+/// Quota reservation lifetime, bridging the stats-flush delay.
+pub const QUOTA_RESERVATION_TTL_MS: i64 = 120_000;
+/// Download lease protecting a blob from GC while it streams.
+pub const DOWNLOAD_LEASE_TTL_SECONDS: i64 = 180;
+/// Retention pruning runs at most this often per vault.
+pub const RETENTION_CHECK_INTERVAL_MS: i64 = 3_600_000;
+
+// Env-overridable defaults (wrangler vars):
+/// DEFAULT_RETENTION_DAYS
+pub const DEFAULT_RETENTION_DAYS: i64 = 30;
+/// DEFAULT_MAX_VERSIONS_PER_FILE
+pub const DEFAULT_MAX_VERSIONS_PER_FILE: i64 = 30;
+/// SYNC_TOKEN_TTL_SECONDS
+pub const DEFAULT_SYNC_TOKEN_TTL_SECONDS: i64 = 120;
+/// SOCKET_AUTH_SECONDS
+pub const DEFAULT_SOCKET_AUTH_SECONDS: i64 = 900;
