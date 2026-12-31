@@ -123,16 +123,25 @@ impl SyncCoordinator {
                SELECT version_id FROM file_versions \
                WHERE file_id = f.file_id AND is_deleted = 0 ORDER BY revision DESC LIMIT 1) \
              WHERE f.deleted_at IS NOT NULL";
+        let before_file_id = params.get("before_file_id").cloned().unwrap_or_default();
         let rows = if let Some(before) = before_deleted_at {
             sql_query::<DeletedRow>(
                 &sql,
-                &format!("{base} AND f.deleted_at < ? ORDER BY f.deleted_at DESC LIMIT ?"),
-                vec![sv_i(before), sv_i(limit + 1)],
+                &format!(
+                    "{base} AND (f.deleted_at < ? OR (f.deleted_at = ? AND f.file_id < ?)) \
+                     ORDER BY f.deleted_at DESC, f.file_id DESC LIMIT ?"
+                ),
+                vec![
+                    sv_i(before),
+                    sv_i(before),
+                    sv_s(&before_file_id),
+                    sv_i(limit + 1),
+                ],
             )
         } else {
             sql_query::<DeletedRow>(
                 &sql,
-                &format!("{base} ORDER BY f.deleted_at DESC LIMIT ?"),
+                &format!("{base} ORDER BY f.deleted_at DESC, f.file_id DESC LIMIT ?"),
                 vec![sv_i(limit + 1)],
             )
         }?;
@@ -169,6 +178,7 @@ impl SyncCoordinator {
         if !validate_id(&body.device_id, "dev") {
             return Err(ApiError::bad_request("invalid device_id"));
         }
+        check_session_device(&req, &body.device_id)?;
         match (&body.override_encrypted_path, &body.override_path_hash) {
             (Some(p), Some(h)) => {
                 validate_b64u_field(p, "override_encrypted_path")?;

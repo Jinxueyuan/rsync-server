@@ -228,11 +228,12 @@ async fn dispatch(req: Request, env: &Env) -> ApiResult<Response> {
         }
         (Method::Get, ["vaults", vault_id, "ws"]) => {
             validate_vault_id(vault_id)?;
-            forward_to_do(req, env, vault_id).await
+            forward_to_do(req, env, vault_id, None).await
         }
         (m, [prefix, vault_id, tail @ ..]) if *prefix == "vaults" && !tail.is_empty() => {
             validate_vault_id(vault_id)?;
-            let (_auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
+            let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
+            auth.require_native()?;
             let allowed = match (&m, tail) {
                 (Method::Post, [a]) => *a == "commits",
                 (Method::Get, [a]) => *a == "changes" || *a == "deleted",
@@ -245,7 +246,7 @@ async fn dispatch(req: Request, env: &Env) -> ApiResult<Response> {
             if !allowed {
                 return Err(ApiError::not_found("route not found"));
             }
-            forward_to_do(req, env, vault_id).await
+            forward_to_do(req, env, vault_id, Some(&auth.device_id)).await
         }
         _ => Err(ApiError::not_found("route not found")),
     }

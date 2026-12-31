@@ -174,7 +174,7 @@ def main():
     expect(status == 200 and tok["sync_token"] and "/ws" in tok["ws_url"], "sync token issued")
 
     # Blob upload / download / missing.
-    blob = os.urandom(200)
+    blob = b"\x01" + os.urandom(199)
     blob_hash = sha256_hex(blob)
     status, body, _ = request("POST", f"/vaults/{vid}/blobs/missing", {"hashes": [blob_hash]}, token=access)
     expect(status == 200 and body["missing"] == [blob_hash], "missing blob reported")
@@ -313,7 +313,7 @@ def main():
            "batch commit mutations observe each other")
 
     # WebSocket realtime protocol test.
-    asyncio.run(ws_test(vid, access, refresh, device_id, mutation, path_hash, other_file))
+    asyncio.run(ws_test(vid, access, refresh, device_id, mutation, path_hash, other_file, reg))
 
     # Delete vault.
     status, body, _ = request("DELETE", f"/vaults/{vid}", token=access)
@@ -325,7 +325,7 @@ def main():
     print("ALL SERVER INTEGRATION TESTS PASSED")
 
 
-async def ws_test(vid, access, refresh, device_id, mutation, path_hash, other_file):
+async def ws_test(vid, access, refresh, device_id, mutation, path_hash, other_file, reg):
     import websockets
 
     status, tok, _ = request("POST", f"/vaults/{vid}/sync-token", {}, token=access)
@@ -359,9 +359,13 @@ async def ws_test(vid, access, refresh, device_id, mutation, path_hash, other_fi
                 "path_hash": sha256_hex(b"docs/ws-pushed.md"),
                 "encrypted_path": b64u(b"encrypted-ws-path"),
             }
-            status, body, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": "dev_" + ulid(), "mutations": [
+            # Second device session: commit device_id must match its session.
+            other_device = "dev_" + ulid()
+            status, login2, _ = request("POST", "/auth/login", {**reg, "device_id": other_device})
+            expect(status == 200, "second device login")
+            status, body, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": other_device, "mutations": [
                 ws_mutation
-            ]}, token=access)
+            ]}, token=login2["access_token"])
             expect(status == 200, "ws commit from another device")
             pushed = None
             for _ in range(5):

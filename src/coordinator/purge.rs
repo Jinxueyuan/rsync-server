@@ -37,7 +37,8 @@ impl SyncCoordinator {
             &format!("SELECT {VERSION_COLUMNS} FROM (\
                SELECT v.*, ROW_NUMBER() OVER (PARTITION BY v.file_id ORDER BY v.revision DESC) AS rn \
                FROM file_versions v JOIN files f ON f.file_id = v.file_id \
-               WHERE v.version_id != f.current_version_id) \
+               WHERE v.version_id != f.current_version_id AND NOT (f.deleted_at IS NOT NULL AND v.is_deleted = 0 AND v.revision = \
+                   (SELECT MAX(revision) FROM file_versions WHERE file_id = v.file_id AND is_deleted = 0))) \
              WHERE created_at < ? OR rn > ?"),
             vec![sv_i(cutoff), sv_i(policy.max_versions.max(1))],
         )?;
@@ -55,8 +56,8 @@ pub(super) fn validate_purge_request(body: &PurgeRequest) -> ApiResult<()> {
     match body.mode.as_str() {
         "all_history" | "deleted_only" => Ok(()),
         "older_than_days" => {
-            if body.days.unwrap_or(0) <= 0 {
-                return Err(ApiError::bad_request("days must be a positive integer"));
+            if !(1..=36500).contains(&body.days.unwrap_or(0)) {
+                return Err(ApiError::bad_request("days must be between 1 and 36500"));
             }
             Ok(())
         }
@@ -96,7 +97,7 @@ pub(super) fn select_purge_versions(
     sql: &SqlStorage,
     body: &PurgeRequest,
     now: i64,
-) -> Result<(Vec<VersionRow>, Vec<String>)> {
+) -> ApiResult<(Vec<VersionRow>, Vec<String>)> {
     match body.mode.as_str() {
         "all_history" => {
             let rows = sql_query::<VersionRow>(
@@ -104,7 +105,8 @@ pub(super) fn select_purge_versions(
                 "SELECT v.version_id, v.file_id, v.revision, v.encrypted_path, v.path_hash, \
                  v.encrypted_meta, v.ciphertext_bytes, v.chunks_json, v.device_id, v.is_deleted, \
                  v.created_at FROM file_versions v JOIN files f ON f.file_id = v.file_id \
-                 WHERE v.version_id != f.current_version_id",
+                 WHERE v.version_id != f.current_version_id AND NOT (f.deleted_at IS NOT NULL AND v.is_deleted = 0 AND v.revision = \
+                   (SELECT MAX(revision) FROM file_versions WHERE file_id = v.file_id AND is_deleted = 0))",
                 vec![],
             )?;
             Ok((rows, vec![]))
@@ -117,7 +119,8 @@ pub(super) fn select_purge_versions(
                 "SELECT v.version_id, v.file_id, v.revision, v.encrypted_path, v.path_hash, \
                  v.encrypted_meta, v.ciphertext_bytes, v.chunks_json, v.device_id, v.is_deleted, \
                  v.created_at FROM file_versions v JOIN files f ON f.file_id = v.file_id \
-                 WHERE v.version_id != f.current_version_id AND v.created_at < ?",
+                 WHERE v.version_id != f.current_version_id AND v.created_at < ? AND NOT (f.deleted_at IS NOT NULL AND v.is_deleted = 0 AND v.revision = \
+                   (SELECT MAX(revision) FROM file_versions WHERE file_id = v.file_id AND is_deleted = 0))",
                 vec![sv_i(cutoff)],
             )?;
             Ok((rows, vec![]))
@@ -125,12 +128,16 @@ pub(super) fn select_purge_versions(
         "keep_latest" => {
             let keep = body.keep_count.unwrap_or(0).max(0) as usize;
             #[derive(Deserialize)]
-            struct FileRef {
+            struct FileRefDeleted {
                 file_id: String,
                 current_version_id: String,
+                deleted_at: Option<i64>,
             }
-            let files =
-                sql_query::<FileRef>(sql, "SELECT file_id, current_version_id FROM files", vec![])?;
+            let files = sql_query::<FileRefDeleted>(
+                sql,
+                "SELECT file_id, current_version_id, deleted_at FROM files",
+                vec![],
+            )?;
             let mut selected = Vec::new();
             for f in files {
                 let versions = sql_query::<VersionRow>(
@@ -138,10 +145,17 @@ pub(super) fn select_purge_versions(
                     &format!("SELECT {VERSION_COLUMNS} FROM file_versions WHERE file_id = ? ORDER BY revision DESC"),
                     vec![sv_s(&f.file_id)],
                 )?;
-                let history: Vec<VersionRow> = versions
+                let mut history: Vec<VersionRow> = versions
                     .into_iter()
                     .filter(|v| v.version_id != f.current_version_id)
                     .collect();
+                if f.deleted_at.is_some() {
+                    // Keep the last content version so the recycle-bin
+                    // entry stays restorable.
+                    if let Some(pos) = history.iter().position(|v| v.is_deleted == 0) {
+                        history.remove(pos);
+                    }
+                }
                 for v in history.into_iter().skip(keep) {
                     selected.push(v);
                 }
@@ -185,7 +199,7 @@ pub(super) fn select_purge_versions(
                 vec![sv_s(&file_id)],
             )?;
             let Some(file) = file else {
-                return Err(Error::RustError("file not found".into()));
+                return Err(ApiError::not_found("file not found"));
             };
             let versions = sql_query::<VersionRow>(
                 sql,
@@ -200,7 +214,7 @@ pub(super) fn select_purge_versions(
                 .collect();
             Ok((selected, vec![]))
         }
-        _ => Err(Error::RustError("invalid purge mode".into())),
+        _ => Err(ApiError::bad_request("invalid purge mode")),
     }
 }
 

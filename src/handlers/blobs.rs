@@ -5,7 +5,8 @@ pub(super) async fn blobs_missing(
     env: &Env,
     vault_id: &str,
 ) -> ApiResult<Response> {
-    let (_auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
+    let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
+    auth.require_native()?;
     let body: MissingBlobsRequest = parse_body(&mut req).await?;
     if body.hashes.is_empty() || body.hashes.len() > 200 {
         return Err(ApiError::bad_request(
@@ -37,6 +38,7 @@ pub(super) async fn upload_blob(
     hash: &str,
 ) -> ApiResult<Response> {
     let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
+    auth.require_native()?;
     if !is_sha256_hex(hash) {
         return Err(ApiError::bad_request("invalid ciphertextSha256"));
     }
@@ -61,6 +63,11 @@ pub(super) async fn upload_blob(
     // The URL hash is the content address: never store bytes that do not
     // hash to it, and never let an existing (possibly poisoned) object
     // short-circuit a correct upload.
+    if bytes.len() < 41 || bytes[0] != 0x01 {
+        return Err(ApiError::bad_request(
+            "ciphertext chunk must be [version=0x01 | nonce(24B) | ciphertext | tag(16B)]",
+        ));
+    }
     if sha256_hex(&bytes) != hash {
         return Err(ApiError::bad_request(
             "blob content does not match its sha256 hash",
@@ -196,7 +203,8 @@ pub(super) async fn download_blob(
     vault_id: &str,
     hash: &str,
 ) -> ApiResult<Response> {
-    let (_auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
+    let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
+    auth.require_native()?;
     if !is_sha256_hex(hash) {
         return Err(ApiError::bad_request("invalid ciphertextSha256"));
     }

@@ -92,6 +92,7 @@ fn session_response(
 }
 
 pub(super) async fn register(mut req: Request, env: &Env) -> ApiResult<Response> {
+    check_origin_if_present(&req)?;
     let body: AuthRequest = parse_body(&mut req).await?;
     let email = body.email.trim().to_lowercase();
     if !validate_email(&email) {
@@ -116,7 +117,11 @@ pub(super) async fn register(mut req: Request, env: &Env) -> ApiResult<Response>
     let existing =
         db_first::<EmailRow>(&db, "SELECT id FROM users WHERE email = ?1", &[js(&email)]).await?;
     if existing.is_some() {
-        return Err(ApiError::bad_request("email already registered"));
+        return Err(ApiError::new(
+            409,
+            "email_conflict",
+            "email already registered",
+        ));
     }
 
     let password_hash = hash_password(&body.password).await?;
@@ -182,6 +187,7 @@ pub(super) struct UserRow {
 }
 
 pub(super) async fn login(mut req: Request, env: &Env) -> ApiResult<Response> {
+    check_origin_if_present(&req)?;
     let body: AuthRequest = parse_body(&mut req).await?;
     let email = body.email.trim().to_lowercase();
     let device_name = validate_device(&body)?;
@@ -322,35 +328,35 @@ pub(super) async fn refresh(mut req: Request, env: &Env) -> ApiResult<Response> 
     // Compare-and-swap on the old hash: two concurrent refreshes of the same
     // token must not both succeed (the loser would later look like a replay
     // and get the whole session revoked).
-    let cas = db_run(
-        &db,
-        "UPDATE sessions SET refresh_token_hash = ?1, last_active_at = ?2 \
+    // History insert + CAS in one D1 batch (transactional): a concurrent
+    // duplicate can never observe the rotated hash without the history row
+    // (which would make it look like a replay and revoke the session).
+    let stmts = vec![
+        db.prepare(
+            "INSERT OR REPLACE INTO refresh_token_history (token_hash, session_id, rotated_at) \
+             VALUES (?1, ?2, ?3)",
+        )
+        .bind(&[js(&token_hash), js(&session.id), ji(now)])
+        .map_err(db_err)?,
+        db.prepare(
+            "UPDATE sessions SET refresh_token_hash = ?1, last_active_at = ?2 \
              WHERE id = ?3 AND refresh_token_hash = ?4 AND revoked_at IS NULL AND expires_at > ?2",
-        &[js(&new_hash), ji(now), js(&session.id), js(&token_hash)],
-    )
-    .await?;
-    let changed = cas
-        .meta()
-        .ok()
-        .flatten()
+        )
+        .bind(&[js(&new_hash), ji(now), js(&session.id), js(&token_hash)])
+        .map_err(db_err)?,
+    ];
+    let results = db.batch(stmts).await.map_err(db_err)?;
+    let changed = results
+        .get(1)
+        .and_then(|r| r.meta().ok().flatten())
         .and_then(|m| m.changes)
         .unwrap_or(0);
     if changed == 0 {
-        // This request read the session before rotation, so it is a
-        // concurrent duplicate refresh, not a later replay: do not revoke.
-        // (A replay arriving after rotation finds no session by hash and
-        // takes the revocation path above.)
+        // Concurrent duplicate refresh, not a later replay: do not revoke.
         return Err(ApiError::conflict(
             "refresh token was already rotated; retry with the newest token",
         ));
     }
-    db_run(
-        &db,
-        "INSERT OR REPLACE INTO refresh_token_history (token_hash, session_id, rotated_at) \
-         VALUES (?1, ?2, ?3)",
-        &[js(&token_hash), js(&session.id), ji(now)],
-    )
-    .await?;
 
     let secret = jwt_secret(env)?;
     let claims = Claims {
@@ -388,8 +394,9 @@ pub(super) async fn logout(mut req: Request, env: &Env) -> ApiResult<Response> {
     let cookie_refresh = get_cookie(&req, "refresh_token");
     if cookie_refresh.is_some() || get_cookie(&req, "access_token").is_some() {
         // Cookie based web logout must pass CSRF origin check.
-        let has_bearer = req.headers().get("Authorization").ok().flatten().is_some();
-        if !has_bearer {
+        {
+            // Even with an Authorization header: cookie presence means a
+            // browser context, so CSRF rules apply.
             let origin = req
                 .headers()
                 .get("Origin")

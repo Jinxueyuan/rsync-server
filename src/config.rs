@@ -32,7 +32,6 @@ pub const MAX_COMMIT_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DO_BODY_BYTES: usize = 64 * 1024;
 
 /// WebSocket clients must re-authenticate after this long.
-pub const REAUTH_AFTER_MS: i64 = 840_000;
 /// Same-device version coalescing window.
 pub const COALESCE_WINDOW_MS: i64 = 300_000;
 /// Grace period before an unreferenced blob is physically deleted.

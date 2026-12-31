@@ -74,6 +74,7 @@ pub(super) async fn authenticate_vault(
         session_id: String,
         user_id: String,
         device_id: String,
+        platform: String,
         revoked_at: Option<i64>,
         session_expires_at: i64,
         quota_bytes: i64,
@@ -102,7 +103,7 @@ pub(super) async fn authenticate_vault(
     let row = db_first::<Row>(
         &db,
         "SELECT s.id AS session_id, s.user_id AS user_id, s.device_id AS device_id, \
-             s.revoked_at AS revoked_at, \
+             s.platform AS platform, s.revoked_at AS revoked_at, \
              s.expires_at AS session_expires_at, u.quota_bytes AS quota_bytes, \
              v.id AS v_id, v.user_id AS v_user_id, v.name AS v_name, \
              v.kdf_algorithm AS v_kdf_algorithm, v.kdf_salt AS v_kdf_salt, \
@@ -136,6 +137,7 @@ pub(super) async fn authenticate_vault(
         user_id: row.user_id.clone(),
         session_id: row.session_id,
         device_id: row.device_id,
+        platform: row.platform,
         quota_bytes: row.quota_bytes,
     };
     let vault = VaultRow {
@@ -185,16 +187,36 @@ pub(super) async fn dashboard_vaults(req: Request, env: &Env) -> ApiResult<Respo
              last_synced_at, created_at \
              FROM vaults WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 200", &[js(&auth.user_id)]).await?;
 
-    let mut total_used = 0i64;
-    let mut total_current = 0i64;
-    let mut total_history = 0i64;
-    let mut total_reclaiming = 0i64;
+    // Totals cover all vaults, not just the 200 listed below.
+    #[derive(Deserialize)]
+    struct TotalsRow {
+        used: i64,
+        current: i64,
+        history: i64,
+        reclaiming: i64,
+    }
+    let totals = db_first::<TotalsRow>(
+        &db,
+        "SELECT COALESCE(SUM(used_bytes),0) AS used, COALESCE(SUM(current_bytes),0) AS current, \
+         COALESCE(SUM(history_bytes),0) AS history, COALESCE(SUM(reclaiming_bytes),0) AS reclaiming \
+         FROM vaults WHERE user_id = ?1 AND deleted_at IS NULL",
+        &[js(&auth.user_id)],
+    )
+    .await?
+    .unwrap_or(TotalsRow {
+        used: 0,
+        current: 0,
+        history: 0,
+        reclaiming: 0,
+    });
+    let (total_used, total_current, total_history, total_reclaiming) = (
+        totals.used,
+        totals.current,
+        totals.history,
+        totals.reclaiming,
+    );
     let mut vaults = Vec::new();
     for r in rows {
-        total_used += r.used_bytes;
-        total_current += r.current_bytes;
-        total_history += r.history_bytes;
-        total_reclaiming += r.reclaiming_bytes;
         vaults.push(json!({
             "id": r.id,
             "name": r.name,
@@ -304,6 +326,7 @@ pub(super) async fn ensure_unique_vault_name(
 
 pub(super) async fn create_vault(mut req: Request, env: &Env) -> ApiResult<Response> {
     let auth = authenticate(&req, env).await?;
+    auth.require_native()?;
     let body: CreateVaultRequest = parse_body(&mut req).await?;
     let name = body.name.trim().to_string();
     if name.is_empty() || name.chars().count() > 128 {
@@ -400,7 +423,8 @@ pub(super) async fn get_key_envelope(
     env: &Env,
     vault_id: &str,
 ) -> ApiResult<Response> {
-    let (_auth, row) = authenticate_vault(&req, env, vault_id).await?;
+    let (auth, row) = authenticate_vault(&req, env, vault_id).await?;
+    auth.require_native()?;
     Ok(json_response(
         &json!({
             "vault_id": row.id,
@@ -475,7 +499,17 @@ pub(super) async fn do_stub(env: &Env, vault_id: &str) -> ApiResult<Stub> {
         .map_err(|e| ApiError::internal(format!("DO stub error: {e}")))
 }
 
-pub(super) async fn forward_to_do(req: Request, env: &Env, vault_id: &str) -> ApiResult<Response> {
+pub(super) async fn forward_to_do(
+    mut req: Request,
+    env: &Env,
+    vault_id: &str,
+    session_device: Option<&str>,
+) -> ApiResult<Response> {
+    if let Some(device) = session_device {
+        if let Ok(headers) = req.headers_mut() {
+            let _ = headers.set("X-Session-Device-Id", device);
+        }
+    }
     let stub = do_stub(env, vault_id).await?;
     stub.fetch_with_request(req)
         .await
@@ -526,12 +560,9 @@ pub(super) async fn issue_sync_token(
     vault_id: &str,
 ) -> ApiResult<Response> {
     let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
-    let ttl = env_i64(
-        env,
-        "SYNC_TOKEN_TTL_SECONDS",
-        DEFAULT_SYNC_TOKEN_TTL_SECONDS,
-    );
-    let socket_auth = env_i64(env, "SOCKET_AUTH_SECONDS", DEFAULT_SOCKET_AUTH_SECONDS);
+    auth.require_native()?;
+    let ttl = sync_token_ttl_seconds(env);
+    let socket_auth = socket_auth_seconds(env);
     let now = now();
     let claims = Claims {
         sub: auth.user_id.clone(),

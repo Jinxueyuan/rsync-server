@@ -23,11 +23,21 @@ impl SyncCoordinator {
             .flatten()
             .unwrap_or_default();
         let mut token: Option<String> = None;
+        let mut has_v1 = false;
         for part in protocols_raw.split(',') {
             let p = part.trim();
+            if p == "sync.v1" {
+                has_v1 = true;
+            }
             if let Some(t) = p.strip_prefix("sync.auth.") {
+                if token.is_some() {
+                    return Err(ApiError::bad_request("multiple sync.auth subprotocols"));
+                }
                 token = Some(t.to_string());
             }
+        }
+        if !has_v1 {
+            return Err(ApiError::bad_request("missing sync.v1 subprotocol"));
         }
         let token = token.ok_or_else(|| ApiError::unauthorized("missing sync.auth subprotocol"))?;
         let secret = jwt_secret(&self.env)?;
@@ -36,25 +46,27 @@ impl SyncCoordinator {
         if claims.vlt.as_deref() != Some(vault_id) {
             return Err(ApiError::forbidden("sync token vault mismatch"));
         }
-        // Ensure the underlying session has not been revoked.
-        if let Ok(db) = self.env.d1("DB") {
-            let row = db
-                .prepare("SELECT revoked_at FROM sessions WHERE id = ?1")
-                .bind(&[js(&claims.sid)])?
-                .first::<RevokedRow>(None)
-                .await?;
-            match row {
-                Some(r) if r.revoked_at.is_none() => {}
-                _ => return Err(ApiError::session_revoked("session revoked")),
-            }
+        // Ensure the underlying session has not been revoked (fail closed).
+        let db = self.env.d1("DB")?;
+        let row = db
+            .prepare("SELECT revoked_at FROM sessions WHERE id = ?1")
+            .bind(&[js(&claims.sid)])?
+            .first::<RevokedRow>(None)
+            .await?;
+        match row {
+            Some(r) if r.revoked_at.is_none() => {}
+            _ => return Err(ApiError::session_revoked("session revoked")),
         }
 
         let pair = WebSocketPair::new()?;
         let tag = format!("dev:{}", claims.dev);
         self.state.accept_websocket_with_tags(&pair.server, &[&tag]);
-        let _ = pair
-            .server
-            .serialize_attachment(HelloState { hello: false });
+        let _ = pair.server.serialize_attachment(HelloState {
+            hello: false,
+            session_id: claims.sid.clone(),
+            device_id: claims.dev.clone(),
+            auth_expires_at: now_ms() + socket_auth_seconds(&self.env) * 1000,
+        });
         let mut resp = Response::from_websocket(pair.client)?;
         let _ = resp.headers_mut().set("Sec-WebSocket-Protocol", "sync.v1");
         Ok(resp)
@@ -70,6 +82,7 @@ impl SyncCoordinator {
         if !validate_id(&body.device_id, "dev") {
             return Err(ApiError::bad_request("device_id must be dev_<ULID>"));
         }
+        check_session_device(&req, &body.device_id)?;
         if body.mutations.is_empty() || body.mutations.len() > 50 {
             return Err(ApiError::bad_request(
                 "mutations must contain between 1 and 50 items",
@@ -180,7 +193,7 @@ impl SyncCoordinator {
             })
             .collect();
         let payload = ChangesResponse {
-            latest_cursor: latest.max(after_cursor),
+            latest_cursor: latest,
             has_more,
             changes,
         };

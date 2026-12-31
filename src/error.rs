@@ -54,7 +54,7 @@ impl ApiError {
             409,
             "stale_revision",
             format!(
-                "expected base_revision {}, but remote is at {}",
+                "expected revision {}, but remote is at {}",
                 expected, current_revision
             ),
         )

@@ -1,4 +1,4 @@
-use crate::auth::{jwt_secret, verify_jwt};
+use crate::auth::{jwt_secret, socket_auth_seconds, verify_jwt};
 use crate::config::*;
 use crate::error::{json_response, ApiError, ApiResult};
 use crate::models::*;
@@ -491,15 +491,27 @@ impl DurableObject for SyncCoordinator {
         let vault_id = self.cached_vault_id(&sql);
         let mut hello_state = ws
             .deserialize_attachment::<HelloState>()?
-            .unwrap_or(HelloState { hello: false });
+            .unwrap_or_default();
 
+        if hello_state.auth_expires_at > 0
+            && now_ms() > hello_state.auth_expires_at
+            && msg_type != "reauthenticate"
+        {
+            let _ = ws.send_with_str(
+                "{\"type\":\"session_error\",\"code\":\"unauthorized\",\"message\":\"socket authentication expired\"}",
+            );
+            let _ = ws.close(Some(4401), Some("socket authentication expired"));
+            return Ok(());
+        }
         if msg_type == "hello" {
             hello_state.hello = true;
             let _ = ws.serialize_attachment(&hello_state);
             let cursor = latest_cursor(&sql);
             let ack = format!(
                 "{{\"type\":\"hello_ack\",\"requestId\":{},\"cursor\":{},\"reauthenticateAfterMs\":{}}}",
-                request_id_json, cursor, REAUTH_AFTER_MS
+                request_id_json,
+                cursor,
+                (socket_auth_seconds(&self.env) - 60).max(0) * 1000
             );
             let _ = ws.send_with_str(ack);
             return Ok(());
@@ -515,9 +527,11 @@ impl DurableObject for SyncCoordinator {
             "reauthenticate" => {
                 let token = parsed.get("token").and_then(|v| v.as_str()).unwrap_or("");
                 let secret = jwt_secret(&self.env).unwrap_or_default();
-                let verified = verify_jwt(token, &secret, "sync")
-                    .ok()
-                    .filter(|c| c.vlt.as_deref() == Some(vault_id.as_str()));
+                let verified = verify_jwt(token, &secret, "sync").ok().filter(|c| {
+                    c.vlt.as_deref() == Some(vault_id.as_str())
+                        && (hello_state.session_id.is_empty() || c.sid == hello_state.session_id)
+                        && (hello_state.device_id.is_empty() || c.dev == hello_state.device_id)
+                });
                 let mut session_ok = verified.is_some();
                 if let Some(c) = &verified {
                     if let Ok(db) = self.env.d1("DB") {
@@ -535,9 +549,12 @@ impl DurableObject for SyncCoordinator {
                     }
                 }
                 if session_ok {
+                    hello_state.auth_expires_at = now_ms() + socket_auth_seconds(&self.env) * 1000;
+                    let _ = ws.serialize_attachment(&hello_state);
                     let ack = format!(
                         "{{\"type\":\"reauthenticated\",\"requestId\":{},\"reauthenticateAfterMs\":{}}}",
-                        request_id_json, REAUTH_AFTER_MS
+                        request_id_json,
+                        (socket_auth_seconds(&self.env) - 60).max(0) * 1000
                     );
                     let _ = ws.send_with_str(ack);
                 } else {
@@ -573,9 +590,30 @@ impl DurableObject for SyncCoordinator {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// The gateway stamps the authenticated session's device into this header;
+/// commit/restore bodies must claim the same device (no spoofed attribution
+/// or broadcast exclusion).
+fn check_session_device(req: &Request, claimed: &str) -> ApiResult<()> {
+    if let Some(session_device) = req.headers().get("X-Session-Device-Id").ok().flatten() {
+        if session_device != claimed {
+            return Err(ApiError::forbidden(
+                "device_id does not match the authenticated session",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct HelloState {
     hello: bool,
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    device_id: String,
+    /// Connection authentication deadline (ms); reauthenticate extends it.
+    #[serde(default)]
+    auth_expires_at: i64,
 }
 
 impl SyncCoordinator {

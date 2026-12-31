@@ -22,6 +22,28 @@ pub fn env_i64(env: &Env, key: &str, default: i64) -> i64 {
         .unwrap_or(default)
 }
 
+/// Sync-token TTL, clamped so a misconfigured env cannot mint immortal or
+/// stillborn tokens.
+pub fn sync_token_ttl_seconds(env: &Env) -> i64 {
+    env_i64(
+        env,
+        "SYNC_TOKEN_TTL_SECONDS",
+        crate::config::DEFAULT_SYNC_TOKEN_TTL_SECONDS,
+    )
+    .clamp(30, 3600)
+}
+
+/// How long a WebSocket connection stays authenticated before the client
+/// must reauthenticate; clamped to a sane range.
+pub fn socket_auth_seconds(env: &Env) -> i64 {
+    env_i64(
+        env,
+        "SOCKET_AUTH_SECONDS",
+        crate::config::DEFAULT_SOCKET_AUTH_SECONDS,
+    )
+    .clamp(60, 86_400)
+}
+
 /// Fail closed: a missing, placeholder, or short JWT secret is a deployment
 /// error, never a reason to fall back to a publicly known value.
 pub fn jwt_secret(env: &Env) -> ApiResult<String> {
@@ -206,7 +228,30 @@ pub struct AuthContext {
     pub user_id: String,
     pub session_id: String,
     pub device_id: String,
+    pub platform: String,
     pub quota_bytes: i64,
+}
+
+impl AuthContext {
+    /// Sync/data-plane endpoints are for native clients only; web sessions
+    /// are limited to auth + dashboard (protocol §3.2).
+    pub fn require_native(&self) -> ApiResult<()> {
+        if self.platform == "web" {
+            return Err(ApiError::forbidden(
+                "web sessions cannot access sync endpoints",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// If an Origin header is present it must match the service host. Native
+/// clients send no Origin; browsers always do on POST.
+pub(crate) fn check_origin_if_present(req: &Request) -> ApiResult<()> {
+    if req.headers().get("Origin").ok().flatten().is_some() {
+        check_origin(req)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn check_origin(req: &Request) -> ApiResult<()> {
@@ -268,7 +313,7 @@ pub async fn authenticate(req: &Request, env: &Env) -> ApiResult<AuthContext> {
     let row = db
         .prepare(
             "SELECT s.id AS session_id, s.user_id AS user_id, s.device_id AS device_id, \
-             s.revoked_at AS revoked_at, s.expires_at AS expires_at, \
+             s.platform AS platform, s.revoked_at AS revoked_at, s.expires_at AS expires_at, \
              u.quota_bytes AS quota_bytes \
              FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?1",
         )
@@ -286,6 +331,7 @@ pub async fn authenticate(req: &Request, env: &Env) -> ApiResult<AuthContext> {
         user_id: row.user_id,
         session_id: row.session_id,
         device_id: row.device_id,
+        platform: row.platform,
         quota_bytes: row.quota_bytes,
     })
 }
@@ -295,6 +341,7 @@ struct SessionAuthRow {
     session_id: String,
     user_id: String,
     device_id: String,
+    platform: String,
     revoked_at: Option<i64>,
     expires_at: i64,
     quota_bytes: i64,
