@@ -50,7 +50,14 @@ WASM_BINDGEN_BIN=wasm-bindgen wrangler dev --port 8787 --ip 127.0.0.1
 uv run --no-project --with websockets python scripts/integration_test.py
 ```
 
-`TURNSTILE_SECRET` is empty in the default `wrangler.jsonc` for local development: any non-empty `turnstile_token` (for example `dev-bypass`) is accepted. In production set a real Cloudflare Turnstile secret and a strong `JWT_SECRET` via `wrangler secret put`.
+Secrets are never read from `wrangler.jsonc` `vars` (a same-named var would override the production secret on deploy). For local development create `.dev.vars` (git-ignored):
+
+```
+JWT_SECRET=<random string, at least 32 characters>
+ALLOW_DEV_BYPASS=1
+```
+
+`ALLOW_DEV_BYPASS=1` accepts any non-empty `turnstile_token` locally; never set it in production. The worker fails closed when `JWT_SECRET` is missing/short or `TURNSTILE_SECRET` is unset without the bypass. In production set both via `wrangler secret put`, and build the dashboard with `VITE_TURNSTILE_SITE_KEY=<site key>` so the Turnstile widget is rendered.
 
 > Tip: if GitHub release downloads are blocked in your environment, install the `wasm-bindgen` CLI matching `Cargo.lock` (or point `WASM_BINDGEN_BIN` at an existing `wasm-bindgen` binary). `wasm-opt` is disabled in `Cargo.toml` metadata so `worker-build` works offline after compilation.
 
@@ -62,6 +69,7 @@ wrangler r2 bucket create sync-blobs
 wrangler d1 migrations apply sync-db --remote
 wrangler secret put JWT_SECRET
 wrangler secret put TURNSTILE_SECRET
+cd web && VITE_TURNSTILE_SITE_KEY=<site key> npm run build && cd ..
 wrangler deploy
 ```
 

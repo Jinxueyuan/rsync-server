@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   ApiError,
   api,
@@ -71,6 +71,68 @@ export default function App() {
   return <DashboardPage navigate={navigate} />
 }
 
+declare global {
+  interface Window {
+    turnstile?: {
+      render: (el: HTMLElement, opts: Record<string, unknown>) => string
+      remove: (id: string) => void
+      reset: (id?: string) => void
+    }
+  }
+}
+
+const TURNSTILE_SITE_KEY = import.meta.env.VITE_TURNSTILE_SITE_KEY as string | undefined
+
+// Renders the Cloudflare Turnstile widget when VITE_TURNSTILE_SITE_KEY is set
+// at build time. Without a site key (local development) it falls back to a
+// manual token field, which only works when the worker runs with
+// ALLOW_DEV_BYPASS=1 in .dev.vars.
+function TurnstileField({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!TURNSTILE_SITE_KEY || !ref.current) return
+    let widgetId: string | undefined
+    let cancelled = false
+    const render = () => {
+      if (cancelled || !ref.current || !window.turnstile) return
+      widgetId = window.turnstile.render(ref.current, {
+        sitekey: TURNSTILE_SITE_KEY,
+        callback: (token: string) => onChange(token),
+        'expired-callback': () => onChange(''),
+        'error-callback': () => onChange(''),
+      })
+    }
+    if (window.turnstile) {
+      render()
+    } else {
+      const script = document.createElement('script')
+      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
+      script.async = true
+      script.onload = render
+      document.head.appendChild(script)
+    }
+    return () => {
+      cancelled = true
+      if (widgetId && window.turnstile) window.turnstile.remove(widgetId)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  if (TURNSTILE_SITE_KEY) {
+    return <div ref={ref} />
+  }
+  return (
+    <div>
+      <label className="text-xs text-slate-400">Turnstile Token（本地开发：任意非空值，需 ALLOW_DEV_BYPASS=1）</label>
+      <input
+        className="mt-1 w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm outline-none focus:border-emerald-400"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="dev"
+      />
+    </div>
+  )
+}
+
 function AuthPage({
   mode,
   navigate,
@@ -82,12 +144,13 @@ function AuthPage({
 }) {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [turnstile, setTurnstile] = useState('dev-bypass')
+  const [turnstile, setTurnstile] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (!turnstile) { setError('请先完成人机验证'); return }
     setBusy(true)
     setError(null)
     try {
@@ -138,14 +201,7 @@ function AuthPage({
               required
             />
           </div>
-          <div>
-            <label className="text-xs text-slate-400">Turnstile Token（本地开发可留空）</label>
-            <input
-              className="mt-1 w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm outline-none focus:border-emerald-400"
-              value={turnstile}
-              onChange={(e) => setTurnstile(e.target.value)}
-            />
-          </div>
+          <TurnstileField value={turnstile} onChange={setTurnstile} />
           {error && <div className="text-sm text-red-400">{error}</div>}
           <button
             disabled={busy}

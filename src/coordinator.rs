@@ -18,6 +18,9 @@ const DEFAULT_CHUNK_LIMIT: usize = 2_097_193;
 const COALESCE_WINDOW_MS: i64 = 300_000;
 const ORPHAN_GRACE_MS: i64 = 120_000;
 const GC_BATCH_LIMIT: i64 = 100;
+/// A GC claim older than this is assumed abandoned (DO evicted mid-delete)
+/// and may be re-claimed by a later alarm.
+const GC_CLAIM_STALE_MS: i64 = 600_000;
 
 fn js(s: &str) -> JsValue {
     JsValue::from_str(s)
@@ -146,6 +149,7 @@ struct BlobRow {
     size_bytes: i64,
     ref_count: i64,
     orphaned_at: Option<i64>,
+    deleting_at: Option<i64>,
     #[allow(dead_code)]
     created_at: i64,
 }
@@ -195,7 +199,11 @@ fn recompute_stats(sql: &SqlStorage, now: i64, mark_dirty: bool) -> Result<Vault
          VALUES (1, 0, 0, 0, 0, 0, 0, 0, NULL)",
         vec![],
     )?;
-    let used_bytes = scalar_i64(sql, "SELECT COALESCE(SUM(size_bytes), 0) AS v FROM blobs", vec![])?;
+    let used_bytes = scalar_i64(
+        sql,
+        "SELECT COALESCE(SUM(size_bytes), 0) AS v FROM blobs",
+        vec![],
+    )?;
     let reclaiming_bytes = scalar_i64(
         sql,
         "SELECT COALESCE(SUM(CASE WHEN ref_count = 0 AND orphaned_at IS NOT NULL THEN size_bytes ELSE 0 END), 0) AS v FROM blobs",
@@ -366,6 +374,7 @@ impl SyncCoordinator {
                 size_bytes INTEGER NOT NULL,\
                 ref_count INTEGER NOT NULL,\
                 orphaned_at INTEGER,\
+                deleting_at INTEGER,\
                 created_at INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS idx_blobs_orphaned ON blobs(orphaned_at) WHERE ref_count = 0",
             "CREATE TABLE IF NOT EXISTS changelog (\
@@ -373,6 +382,12 @@ impl SyncCoordinator {
                 file_id TEXT NOT NULL,\
                 version_id TEXT NOT NULL,\
                 op TEXT NOT NULL CHECK (op IN ('upsert', 'delete', 'restore')),\
+                revision INTEGER,\
+                encrypted_path TEXT,\
+                path_hash TEXT,\
+                encrypted_meta TEXT,\
+                ciphertext_bytes INTEGER,\
+                chunks_json TEXT,\
                 created_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS download_leases (\
                 hash TEXT NOT NULL,\
@@ -392,6 +407,41 @@ impl SyncCoordinator {
         ];
         for stmt in statements {
             sql_exec(sql, stmt, vec![])?;
+        }
+        // Migrations for DO databases created before these columns existed.
+        // changelog carries a snapshot of the version it points at so that
+        // purging/coalescing the version row cannot erase the change (in
+        // particular a delete tombstone) from offline devices' feeds.
+        #[derive(Deserialize)]
+        struct Col {
+            name: String,
+        }
+        for (table, columns) in [
+            ("blobs", vec![("deleting_at", "INTEGER")]),
+            (
+                "changelog",
+                vec![
+                    ("revision", "INTEGER"),
+                    ("encrypted_path", "TEXT"),
+                    ("path_hash", "TEXT"),
+                    ("encrypted_meta", "TEXT"),
+                    ("ciphertext_bytes", "INTEGER"),
+                    ("chunks_json", "TEXT"),
+                ],
+            ),
+        ] {
+            let existing: Vec<Col> =
+                sql_query(sql, &format!("PRAGMA table_info({table})"), vec![])?;
+            let names: HashSet<&str> = existing.iter().map(|c| c.name.as_str()).collect();
+            for (name, ty) in columns {
+                if !names.contains(name) {
+                    sql_exec(
+                        sql,
+                        &format!("ALTER TABLE {table} ADD COLUMN {name} {ty}"),
+                        vec![],
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -451,7 +501,7 @@ impl SyncCoordinator {
             }
         }
         let token = token.ok_or_else(|| ApiError::unauthorized("missing sync.auth subprotocol"))?;
-        let secret = jwt_secret(&self.env);
+        let secret = jwt_secret(&self.env)?;
         let claims = verify_jwt(&token, &secret, "sync")
             .map_err(|e| ApiError::unauthorized(e.to_string()))?;
         if claims.vlt.as_deref() != Some(vault_id) {
@@ -490,7 +540,9 @@ impl SyncCoordinator {
             return Err(ApiError::bad_request("device_id must be dev_<ULID>"));
         }
         if body.mutations.is_empty() || body.mutations.len() > 50 {
-            return Err(ApiError::bad_request("mutations must contain between 1 and 50 items"));
+            return Err(ApiError::bad_request(
+                "mutations must contain between 1 and 50 items",
+            ));
         }
         let now = now_ms();
         let storage = self.state.storage();
@@ -505,7 +557,14 @@ impl SyncCoordinator {
         let device_id = body.device_id.clone();
         let device_for_broadcast = device_id.clone();
         let tx_res = storage.transaction_sync(move || {
-            match commit_tx(&sql_tx, &body, &device_id, now, &mut rc.borrow_mut(), cc.clone()) {
+            match commit_tx(
+                &sql_tx,
+                &body,
+                &device_id,
+                now,
+                &mut rc.borrow_mut(),
+                cc.clone(),
+            ) {
                 Ok(()) => Ok(()),
                 Err(e) => {
                     *ec.borrow_mut() = Some(e);
@@ -572,12 +631,15 @@ impl SyncCoordinator {
         let rows = sql_query::<ChangeRow>(
             &sql,
             "SELECT c.cursor AS cursor, c.op AS op, c.file_id AS file_id, c.version_id AS version_id, \
-             v.revision AS revision, v.encrypted_path AS encrypted_path, v.path_hash AS path_hash, \
-             v.encrypted_meta AS encrypted_meta, v.ciphertext_bytes AS ciphertext_bytes, \
-             v.chunks_json AS chunks_json, \
-             CASE WHEN v.is_deleted = 1 THEN c.created_at ELSE NULL END AS deleted_at, \
+             COALESCE(c.revision, v.revision, 0) AS revision, \
+             COALESCE(c.encrypted_path, v.encrypted_path, '') AS encrypted_path, \
+             COALESCE(c.path_hash, v.path_hash, '') AS path_hash, \
+             COALESCE(c.encrypted_meta, v.encrypted_meta, '') AS encrypted_meta, \
+             COALESCE(c.ciphertext_bytes, v.ciphertext_bytes, 0) AS ciphertext_bytes, \
+             COALESCE(c.chunks_json, v.chunks_json, '[]') AS chunks_json, \
+             CASE WHEN c.op = 'delete' OR v.is_deleted = 1 THEN c.created_at ELSE NULL END AS deleted_at, \
              c.created_at AS updated_at \
-             FROM changelog c JOIN file_versions v ON v.version_id = c.version_id \
+             FROM changelog c LEFT JOIN file_versions v ON v.version_id = c.version_id \
              WHERE c.cursor > ? ORDER BY c.cursor ASC LIMIT ?",
             vec![sv_i(after_cursor), sv_i(limit + 1)],
         )
@@ -788,7 +850,9 @@ impl SyncCoordinator {
             (Some(p), Some(h)) => {
                 validate_b64u_field(p, "override_encrypted_path")?;
                 if !is_sha256_hex(h) {
-                    return Err(ApiError::bad_request("override_path_hash must be sha256 hex"));
+                    return Err(ApiError::bad_request(
+                        "override_path_hash must be sha256 hex",
+                    ));
                 }
             }
             (None, None) => {}
@@ -931,7 +995,9 @@ impl SyncCoordinator {
     async fn handle_missing(&self, mut req: Request) -> ApiResult<Response> {
         let body: MissingBlobsRequest = parse_json_body(&mut req).await?;
         if body.hashes.is_empty() || body.hashes.len() > 200 {
-            return Err(ApiError::bad_request("hashes must contain between 1 and 200 items"));
+            return Err(ApiError::bad_request(
+                "hashes must contain between 1 and 200 items",
+            ));
         }
         for h in &body.hashes {
             if !is_sha256_hex(h) {
@@ -947,7 +1013,7 @@ impl SyncCoordinator {
             }
             let exists = sql_one::<ExistsRow>(
                 &sql,
-                "SELECT 1 AS x FROM blobs WHERE hash = ?",
+                "SELECT 1 AS x FROM blobs WHERE hash = ? AND deleting_at IS NULL",
                 vec![sv_s(&h)],
             )
             .map_err(|e| ApiError::internal(e.to_string()))?
@@ -971,11 +1037,29 @@ impl SyncCoordinator {
         let sql = self.state.storage().sql();
         let existing = sql_one::<BlobRow>(
             &sql,
-            "SELECT hash, size_bytes, ref_count, orphaned_at, created_at FROM blobs WHERE hash = ?",
+            "SELECT hash, size_bytes, ref_count, orphaned_at, deleting_at, created_at FROM blobs WHERE hash = ?",
             vec![sv_s(hash)],
         )
         .map_err(|e| ApiError::internal(e.to_string()))?;
         if let Some(blob) = existing {
+            if blob.deleting_at.is_some() {
+                // GC has claimed this blob; the R2 object is going away.
+                // The client must retry the upload once deletion finishes.
+                return Err(ApiError::conflict(
+                    "blob is being garbage-collected; retry upload",
+                ));
+            }
+            if blob.ref_count == 0 {
+                // Re-upload/re-register of a pending blob restarts its
+                // orphan grace period, otherwise a slow multi-chunk upload
+                // could livelock against GC.
+                sql_exec(
+                    &sql,
+                    "UPDATE blobs SET orphaned_at = ? WHERE hash = ? AND ref_count = 0 AND deleting_at IS NULL",
+                    vec![sv_i(now), sv_s(hash)],
+                )
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            }
             return Ok(json_response(
                 &json!({ "hash": hash, "size_bytes": blob.size_bytes, "exists": true }),
                 200,
@@ -1005,6 +1089,21 @@ impl SyncCoordinator {
         let ttl = body.ttl_seconds.unwrap_or(180).clamp(1, 3600);
         let now = now_ms();
         let sql = self.state.storage().sql();
+        let blob = sql_one::<BlobRow>(
+            &sql,
+            "SELECT hash, size_bytes, ref_count, orphaned_at, deleting_at, created_at FROM blobs WHERE hash = ?",
+            vec![sv_s(hash)],
+        )
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        match blob {
+            None => return Err(ApiError::not_found("ciphertext blob not found")),
+            Some(b) if b.deleting_at.is_some() => {
+                return Err(ApiError::conflict(
+                    "blob is being garbage-collected; retry download",
+                ))
+            }
+            Some(_) => {}
+        }
         sql_exec(
             &sql,
             "INSERT INTO download_leases (hash, expires_at) VALUES (?, ?)",
@@ -1025,7 +1124,7 @@ impl SyncCoordinator {
         let done = storage.transaction_sync(|| {
             sql_exec(
                 &sql,
-                "UPDATE blobs SET ref_count = 0, orphaned_at = ? WHERE ref_count > 0 OR orphaned_at IS NULL",
+                "UPDATE blobs SET ref_count = 0, orphaned_at = ?, deleting_at = NULL WHERE ref_count > 0 OR orphaned_at IS NULL OR deleting_at IS NOT NULL",
                 vec![sv_i(old)],
             )?;
             sql_exec(&sql, "DELETE FROM files", vec![])?;
@@ -1142,7 +1241,11 @@ impl DurableObject for SyncCoordinator {
         let mut next: Option<i64> = None;
 
         // 1. Flush debounced D1 stats when due.
-        let dirty = scalar_i64(&sql, "SELECT stats_dirty AS v FROM vault_meta WHERE id = 1", vec![])?;
+        let dirty = scalar_i64(
+            &sql,
+            "SELECT stats_dirty AS v FROM vault_meta WHERE id = 1",
+            vec![],
+        )?;
         if dirty != 0 {
             let due = kv_get(&sql, "stats_due")?
                 .and_then(|s| s.parse::<i64>().ok())
@@ -1164,27 +1267,64 @@ impl DurableObject for SyncCoordinator {
         }
 
         // 2. Delete expired download leases.
-        let _ = sql_exec(&sql, "DELETE FROM download_leases WHERE expires_at <= ?", vec![sv_i(now)]);
+        let _ = sql_exec(
+            &sql,
+            "DELETE FROM download_leases WHERE expires_at <= ?",
+            vec![sv_i(now)],
+        );
 
-        // 3. Physical GC of orphan blobs whose grace period and leases are satisfied.
+        // 3. Physical GC of orphan blobs whose grace period and leases are
+        // satisfied. Claim first (synchronously, before any await): while a
+        // blob is claimed, register/missing/lease/commit treat it as gone,
+        // so a concurrent commit cannot acquire a blob whose R2 object is
+        // about to be deleted. Stale claims (DO evicted mid-delete) can be
+        // re-claimed.
         let eligible = sql_query::<BlobRow>(
             &sql,
-            "SELECT hash, size_bytes, ref_count, orphaned_at, created_at FROM blobs \
+            "SELECT hash, size_bytes, ref_count, orphaned_at, deleting_at, created_at FROM blobs \
              WHERE ref_count = 0 AND orphaned_at IS NOT NULL AND orphaned_at <= ? \
+             AND (deleting_at IS NULL OR deleting_at <= ?) \
              AND NOT EXISTS (SELECT 1 FROM download_leases l WHERE l.hash = blobs.hash AND l.expires_at > ?) \
              LIMIT ?",
-            vec![sv_i(now - ORPHAN_GRACE_MS), sv_i(now), sv_i(GC_BATCH_LIMIT)],
+            vec![
+                sv_i(now - ORPHAN_GRACE_MS),
+                sv_i(now - GC_CLAIM_STALE_MS),
+                sv_i(now),
+                sv_i(GC_BATCH_LIMIT),
+            ],
         )?;
-        if !eligible.is_empty() {
+        let mut claimed: Vec<BlobRow> = Vec::new();
+        for b in eligible {
+            let updated = sql_exec(
+                &sql,
+                "UPDATE blobs SET deleting_at = ? WHERE hash = ? AND ref_count = 0 \
+                 AND (deleting_at IS NULL OR deleting_at <= ?) \
+                 AND NOT EXISTS (SELECT 1 FROM download_leases l WHERE l.hash = blobs.hash AND l.expires_at > ?)",
+                vec![
+                    sv_i(now),
+                    sv_s(&b.hash),
+                    sv_i(now - GC_CLAIM_STALE_MS),
+                    sv_i(now),
+                ],
+        )?;
+            if updated.rows_written() > 0 {
+                claimed.push(b);
+            }
+        }
+        if !claimed.is_empty() {
             let bucket = self.env.bucket("BLOBS")?;
-            let keys: Vec<String> = eligible
+            let keys: Vec<String> = claimed
                 .iter()
                 .map(|b| format!("vaults/{}/{}", vault_id, b.hash))
                 .collect();
             match bucket.delete_multiple(keys).await {
                 Ok(()) => {
-                    for b in &eligible {
-                        let _ = sql_exec(&sql, "DELETE FROM blobs WHERE hash = ?", vec![sv_s(&b.hash)]);
+                    for b in &claimed {
+                        let _ = sql_exec(
+                            &sql,
+                            "DELETE FROM blobs WHERE hash = ? AND deleting_at = ? AND ref_count = 0",
+                            vec![sv_s(&b.hash), sv_i(now)],
+                        );
                     }
                     let _ = recompute_stats(&sql, now, true);
                     let due = schedule_stats_flush(&sql, now);
@@ -1192,11 +1332,23 @@ impl DurableObject for SyncCoordinator {
                 }
                 Err(e) => {
                     console_error!("R2 batch delete failed: {e}");
+                    // Release our claims so a later alarm can retry.
+                    for b in &claimed {
+                        let _ = sql_exec(
+                            &sql,
+                            "UPDATE blobs SET deleting_at = NULL WHERE hash = ? AND deleting_at = ?",
+                            vec![sv_s(&b.hash), sv_i(now)],
+                        );
+                    }
                     next = Some(next.map(|t| t.min(now + 2000)).unwrap_or(now + 2000));
                 }
             }
         }
-        let remaining_orphans = scalar_i64(&sql, "SELECT COUNT(*) AS v FROM blobs WHERE ref_count = 0", vec![])?;
+        let remaining_orphans = scalar_i64(
+            &sql,
+            "SELECT COUNT(*) AS v FROM blobs WHERE ref_count = 0",
+            vec![],
+        )?;
         if remaining_orphans > 0 {
             let retry = now + 2000;
             next = Some(next.map(|t| t.min(retry)).unwrap_or(retry));
@@ -1276,7 +1428,7 @@ impl DurableObject for SyncCoordinator {
         match msg_type {
             "reauthenticate" => {
                 let token = parsed.get("token").and_then(|v| v.as_str()).unwrap_or("");
-                let secret = jwt_secret(&self.env);
+                let secret = jwt_secret(&self.env).unwrap_or_default();
                 let verified = verify_jwt(token, &secret, "sync")
                     .ok()
                     .filter(|c| c.vlt.as_deref() == Some(vault_id.as_str()));
@@ -1416,11 +1568,7 @@ fn parse_query(req: &Request) -> HashMap<String, String> {
 // Commit transaction
 // ---------------------------------------------------------------------------
 
-fn release_chunks(
-    sql: &SqlStorage,
-    chunks: &[String],
-    now: i64,
-) -> Result<()> {
+fn release_chunks(sql: &SqlStorage, chunks: &[String], now: i64) -> Result<()> {
     for h in chunks {
         sql_exec(
             sql,
@@ -1436,7 +1584,7 @@ fn acquire_chunks(sql: &SqlStorage, chunks: &[String]) -> Result<()> {
     for h in chunks {
         sql_exec(
             sql,
-            "UPDATE blobs SET ref_count = ref_count + 1, orphaned_at = NULL WHERE hash = ?",
+            "UPDATE blobs SET ref_count = ref_count + 1, orphaned_at = NULL WHERE hash = ? AND deleting_at IS NULL",
             vec![sv_s(h)],
         )?;
     }
@@ -1488,11 +1636,15 @@ fn commit_tx(
                 validate_b64u_field(encrypted_path, "encrypted_path")?;
                 validate_b64u_field(encrypted_meta, "encrypted_meta")?;
                 if !is_sha256_hex(path_hash) {
-                    return Err(ApiError::bad_request("path_hash must be lowercase sha256 hex"));
+                    return Err(ApiError::bad_request(
+                        "path_hash must be lowercase sha256 hex",
+                    ));
                 }
                 for h in &chunks {
                     if !is_sha256_hex(h) {
-                        return Err(ApiError::bad_request("chunks must contain lowercase sha256 hashes"));
+                        return Err(ApiError::bad_request(
+                            "chunks must contain lowercase sha256 hashes",
+                        ));
                     }
                 }
 
@@ -1541,7 +1693,7 @@ fn commit_tx(
                     }
                     let exists = sql_one::<ExistsRow>(
                         sql,
-                        "SELECT 1 AS x FROM blobs WHERE hash = ?",
+                        "SELECT 1 AS x FROM blobs WHERE hash = ? AND deleting_at IS NULL",
                         vec![sv_s(h)],
                     )
                     .map_err(map_sql)?
@@ -1634,11 +1786,24 @@ fn commit_tx(
 
                 sql_exec(
                     sql,
-                    "INSERT INTO changelog (file_id, version_id, op, created_at) VALUES (?, ?, 'upsert', ?)",
-                    vec![sv_s(&m.file_id), sv_s(&version_id), sv_i(now)],
+                    "INSERT INTO changelog (file_id, version_id, op, revision, encrypted_path, path_hash, \
+                     encrypted_meta, ciphertext_bytes, chunks_json, created_at) \
+                     VALUES (?, ?, 'upsert', ?, ?, ?, ?, ?, ?, ?)",
+                    vec![
+                        sv_s(&m.file_id),
+                        sv_s(&version_id),
+                        sv_i(new_revision),
+                        sv_s(encrypted_path),
+                        sv_s(path_hash),
+                        sv_s(encrypted_meta),
+                        sv_i(ciphertext_bytes),
+                        sv_s(&chunks_json),
+                        sv_i(now),
+                    ],
                 )
                 .map_err(map_sql)?;
-                let cursor = scalar_i64(sql, "SELECT last_insert_rowid() AS v", vec![]).map_err(map_sql)?;
+                let cursor =
+                    scalar_i64(sql, "SELECT last_insert_rowid() AS v", vec![]).map_err(map_sql)?;
                 cursor_cell.set(cursor);
                 results.push(CommitResultItem {
                     file_id: m.file_id.clone(),
@@ -1700,11 +1865,23 @@ fn commit_tx(
                 .map_err(map_sql)?;
                 sql_exec(
                     sql,
-                    "INSERT INTO changelog (file_id, version_id, op, created_at) VALUES (?, ?, 'delete', ?)",
-                    vec![sv_s(&m.file_id), sv_s(&version_id), sv_i(now)],
+                    "INSERT INTO changelog (file_id, version_id, op, revision, encrypted_path, path_hash, \
+                     encrypted_meta, ciphertext_bytes, chunks_json, created_at) \
+                     VALUES (?, ?, 'delete', ?, ?, ?, ?, ?, '[]', ?)",
+                    vec![
+                        sv_s(&m.file_id),
+                        sv_s(&version_id),
+                        sv_i(new_revision),
+                        sv_s(&f.encrypted_path),
+                        sv_s(&f.path_hash),
+                        sv_s(&f.encrypted_meta),
+                        sv_i(f.ciphertext_bytes),
+                        sv_i(now),
+                    ],
                 )
                 .map_err(map_sql)?;
-                let cursor = scalar_i64(sql, "SELECT last_insert_rowid() AS v", vec![]).map_err(map_sql)?;
+                let cursor =
+                    scalar_i64(sql, "SELECT last_insert_rowid() AS v", vec![]).map_err(map_sql)?;
                 cursor_cell.set(cursor);
                 results.push(CommitResultItem {
                     file_id: m.file_id.clone(),
@@ -1714,7 +1891,9 @@ fn commit_tx(
                 });
             }
             _ => {
-                return Err(ApiError::bad_request("mutation op must be upsert or delete"));
+                return Err(ApiError::bad_request(
+                    "mutation op must be upsert or delete",
+                ));
             }
         }
     }
@@ -1765,10 +1944,8 @@ fn restore_tx(
             body.expected_revision,
         ));
     }
-    let (new_encrypted_path, new_path_hash) = match (
-        &body.override_encrypted_path,
-        &body.override_path_hash,
-    ) {
+    let (new_encrypted_path, new_path_hash) =
+        match (&body.override_encrypted_path, &body.override_path_hash) {
         (Some(p), Some(h)) => (p.clone(), h.clone()),
         _ => (target.encrypted_path.clone(), target.path_hash.clone()),
     };
@@ -1827,8 +2004,20 @@ fn restore_tx(
     .map_err(map_sql)?;
     sql_exec(
         sql,
-        "INSERT INTO changelog (file_id, version_id, op, created_at) VALUES (?, ?, 'restore', ?)",
-        vec![sv_s(file_id), sv_s(&new_version_id), sv_i(now)],
+        "INSERT INTO changelog (file_id, version_id, op, revision, encrypted_path, path_hash, \
+         encrypted_meta, ciphertext_bytes, chunks_json, created_at) \
+         VALUES (?, ?, 'restore', ?, ?, ?, ?, ?, ?, ?)",
+        vec![
+            sv_s(file_id),
+            sv_s(&new_version_id),
+            sv_i(new_revision),
+            sv_s(&new_encrypted_path),
+            sv_s(&new_path_hash),
+            sv_s(&target.encrypted_meta),
+            sv_i(target.ciphertext_bytes),
+            sv_s(&target.chunks_json),
+            sv_i(now),
+        ],
     )
     .map_err(map_sql)?;
     let cursor = scalar_i64(sql, "SELECT last_insert_rowid() AS v", vec![]).map_err(map_sql)?;
@@ -1995,7 +2184,9 @@ fn select_purge_versions(
             )?;
             let selected = versions
                 .into_iter()
-                .filter(|v| wanted.contains(&v.version_id) && v.version_id != file.current_version_id)
+                .filter(|v| {
+                    wanted.contains(&v.version_id) && v.version_id != file.current_version_id
+                })
                 .collect();
             Ok((selected, vec![]))
         }
@@ -2020,7 +2211,7 @@ fn compute_reclaimable(sql: &SqlStorage, versions: &[VersionRow]) -> Result<i64>
     for (hash, occ) in occurrences {
         if let Some(blob) = sql_one::<BlobRow>(
             sql,
-            "SELECT hash, size_bytes, ref_count, orphaned_at, created_at FROM blobs WHERE hash = ?",
+            "SELECT hash, size_bytes, ref_count, orphaned_at, deleting_at, created_at FROM blobs WHERE hash = ?",
             vec![sv_s(&hash)],
         )? {
             if blob.ref_count - occ <= 0 {

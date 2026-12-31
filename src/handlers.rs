@@ -34,7 +34,9 @@ async fn parse_body<T: for<'de> Deserialize<'de>>(req: &mut Request) -> ApiResul
         .map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}")))
 }
 
-async fn parse_optional_body<T: for<'de> Deserialize<'de> + Default>(req: &mut Request) -> ApiResult<T> {
+async fn parse_optional_body<T: for<'de> Deserialize<'de> + Default>(
+    req: &mut Request,
+) -> ApiResult<T> {
     let text = req
         .text()
         .await
@@ -83,7 +85,9 @@ async fn register(mut req: Request, env: &Env) -> ApiResult<Response> {
         return Err(ApiError::bad_request("invalid email"));
     }
     if body.password.chars().count() < 12 {
-        return Err(ApiError::bad_request("password must be at least 12 characters"));
+        return Err(ApiError::bad_request(
+            "password must be at least 12 characters",
+        ));
     }
     if !validate_id(&body.device_id, "dev") {
         return Err(ApiError::bad_request("device_id must be a dev_<ULID>"));
@@ -93,7 +97,9 @@ async fn register(mut req: Request, env: &Env) -> ApiResult<Response> {
         return Err(ApiError::bad_request("invalid device_name"));
     }
     if !validate_platform(&body.platform) {
-        return Err(ApiError::bad_request("platform must be android, windows or web"));
+        return Err(ApiError::bad_request(
+            "platform must be android, windows or web",
+        ));
     }
     verify_turnstile(env, &req, &body.turnstile_token).await?;
 
@@ -144,7 +150,7 @@ async fn register(mut req: Request, env: &Env) -> ApiResult<Response> {
             js(&device_name),
             js(&body.platform),
             js(&refresh_hash),
-            ji(now + REFRESH_TTL_SECONDS),
+            ji(now + REFRESH_TTL_SECONDS * 1000),
             ji(now),
             ji(now),
         ])
@@ -152,7 +158,7 @@ async fn register(mut req: Request, env: &Env) -> ApiResult<Response> {
     ];
     db.batch(stmts).await.map_err(db_err)?;
 
-    let secret = jwt_secret(env);
+    let secret = jwt_secret(env)?;
     let claims = Claims {
         sub: user_id.clone(),
         sid: session_id.clone(),
@@ -205,7 +211,9 @@ async fn login(mut req: Request, env: &Env) -> ApiResult<Response> {
         return Err(ApiError::bad_request("invalid device_name"));
     }
     if !validate_platform(&body.platform) {
-        return Err(ApiError::bad_request("platform must be android, windows or web"));
+        return Err(ApiError::bad_request(
+            "platform must be android, windows or web",
+        ));
     }
     verify_turnstile(env, &req, &body.turnstile_token).await?;
 
@@ -240,7 +248,7 @@ async fn login(mut req: Request, env: &Env) -> ApiResult<Response> {
         js(&device_name),
         js(&body.platform),
         js(&refresh_hash),
-        ji(now + REFRESH_TTL_SECONDS),
+        ji(now + REFRESH_TTL_SECONDS * 1000),
         ji(now),
         ji(now),
     ])
@@ -249,7 +257,7 @@ async fn login(mut req: Request, env: &Env) -> ApiResult<Response> {
     .await
     .map_err(db_err)?;
 
-    let secret = jwt_secret(env);
+    let secret = jwt_secret(env)?;
     let claims = Claims {
         sub: user.id.clone(),
         sid: session_id.clone(),
@@ -367,7 +375,7 @@ async fn refresh(mut req: Request, env: &Env) -> ApiResult<Response> {
     ];
     db.batch(stmts).await.map_err(db_err)?;
 
-    let secret = jwt_secret(env);
+    let secret = jwt_secret(env)?;
     let claims = Claims {
         sub: session.user_id.clone(),
         sid: session.id.clone(),
@@ -411,14 +419,15 @@ async fn logout(mut req: Request, env: &Env) -> ApiResult<Response> {
                 .flatten()
                 .ok_or_else(|| ApiError::forbidden("missing Origin header"))?;
             let req_url = req.url().map_err(|_| ApiError::internal("invalid url"))?;
-            let origin_url = Url::parse(&origin).map_err(|_| ApiError::forbidden("invalid Origin"))?;
+            let origin_url =
+                Url::parse(&origin).map_err(|_| ApiError::forbidden("invalid Origin"))?;
             if origin_url.host_str() != req_url.host_str() {
                 return Err(ApiError::forbidden("Origin does not match service domain"));
             }
         }
     }
     let db = env.d1("DB").map_err(db_err)?;
-    let secret = jwt_secret(env);
+    let secret = jwt_secret(env)?;
     let mut session_id: Option<String> = None;
     let (access_token, _) = extract_access_token(&req);
     if let Some(tok) = access_token {
@@ -520,7 +529,9 @@ async fn revoke_session(req: Request, env: &Env, session_id: &str) -> ApiResult<
         return Err(ApiError::not_found("session not found"));
     };
     if row.user_id != auth.user_id {
-        return Err(ApiError::forbidden("session does not belong to current user"));
+        return Err(ApiError::forbidden(
+            "session does not belong to current user",
+        ));
     }
     db.prepare("UPDATE sessions SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL")
         .bind(&[ji(now()), js(session_id)])
@@ -722,7 +733,11 @@ async fn ensure_unique_vault_name(
         .await
         .map_err(db_err)?;
     if row.is_some() {
-        return Err(ApiError::new(409, "name_conflict", "vault name already exists"));
+        return Err(ApiError::new(
+            409,
+            "name_conflict",
+            "vault name already exists",
+        ));
     }
     Ok(())
 }
@@ -741,10 +756,14 @@ async fn create_vault(mut req: Request, env: &Env) -> ApiResult<Response> {
         .max_versions
         .unwrap_or_else(|| env_i64(env, "DEFAULT_MAX_VERSIONS_PER_FILE", 30));
     if !(1..=3650).contains(&retention_days) {
-        return Err(ApiError::bad_request("retention_days must be between 1 and 3650"));
+        return Err(ApiError::bad_request(
+            "retention_days must be between 1 and 3650",
+        ));
     }
     if !(1..=1000).contains(&max_versions) {
-        return Err(ApiError::bad_request("max_versions must be between 1 and 1000"));
+        return Err(ApiError::bad_request(
+            "max_versions must be between 1 and 1000",
+        ));
     }
     let envelope = body
         .key_envelope
@@ -836,21 +855,23 @@ async fn patch_vault(mut req: Request, env: &Env, vault_id: &str) -> ApiResult<R
     }
     if let Some(r) = body.retention_days {
         if !(1..=3650).contains(&r) {
-            return Err(ApiError::bad_request("retention_days must be between 1 and 3650"));
+            return Err(ApiError::bad_request(
+                "retention_days must be between 1 and 3650",
+            ));
         }
         retention = r;
     }
     if let Some(m) = body.max_versions {
         if !(1..=1000).contains(&m) {
-            return Err(ApiError::bad_request("max_versions must be between 1 and 1000"));
+            return Err(ApiError::bad_request(
+                "max_versions must be between 1 and 1000",
+            ));
         }
         max_versions = m;
     }
     let db = env.d1("DB").map_err(db_err)?;
     ensure_unique_vault_name(&db, &auth.user_id, &name, Some(vault_id)).await?;
-    db.prepare(
-        "UPDATE vaults SET name = ?1, retention_days = ?2, max_versions = ?3 WHERE id = ?4",
-    )
+    db.prepare("UPDATE vaults SET name = ?1, retention_days = ?2, max_versions = ?3 WHERE id = ?4")
     .bind(&[js(&name), ji(retention), ji(max_versions), js(vault_id)])
     .map_err(db_err)?
     .run()
@@ -935,7 +956,7 @@ async fn issue_sync_token(req: Request, env: &Env, vault_id: &str) -> ApiResult<
         exp: now / 1000 + ttl,
         vlt: Some(vault_id.to_string()),
     };
-    let token = sign_jwt(&jwt_secret(env), &claims)?;
+    let token = sign_jwt(&jwt_secret(env)?, &claims)?;
     let url = req.url().map_err(|_| ApiError::internal("invalid url"))?;
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     let host = match url.port() {
@@ -964,11 +985,15 @@ async fn blobs_missing(mut req: Request, env: &Env, vault_id: &str) -> ApiResult
     require_vault(env, vault_id, &auth.user_id).await?;
     let body: MissingBlobsRequest = parse_body(&mut req).await?;
     if body.hashes.is_empty() || body.hashes.len() > 200 {
-        return Err(ApiError::bad_request("hashes must contain between 1 and 200 items"));
+        return Err(ApiError::bad_request(
+            "hashes must contain between 1 and 200 items",
+        ));
     }
     for h in &body.hashes {
         if !is_sha256_hex(h) {
-            return Err(ApiError::bad_request("hashes must be lower-case 64-char sha256 hex"));
+            return Err(ApiError::bad_request(
+                "hashes must be lower-case 64-char sha256 hex",
+            ));
         }
     }
     // Forward a reconstructed request to the DO.
@@ -982,7 +1007,12 @@ async fn blobs_missing(mut req: Request, env: &Env, vault_id: &str) -> ApiResult
     .await
 }
 
-async fn upload_blob(mut req: Request, env: &Env, vault_id: &str, hash: &str) -> ApiResult<Response> {
+async fn upload_blob(
+    mut req: Request,
+    env: &Env,
+    vault_id: &str,
+    hash: &str,
+) -> ApiResult<Response> {
     let auth = authenticate(&req, env).await?;
     require_vault(env, vault_id, &auth.user_id).await?;
     if !is_sha256_hex(hash) {
@@ -991,7 +1021,9 @@ async fn upload_blob(mut req: Request, env: &Env, vault_id: &str, hash: &str) ->
     if let Ok(Some(cl)) = req.headers().get("Content-Length") {
         if let Ok(n) = cl.trim().parse::<usize>() {
             if n > MAX_CHUNK_BYTES {
-                return Err(ApiError::bad_request("ciphertext chunk exceeds maximum size"));
+                return Err(ApiError::bad_request(
+                    "ciphertext chunk exceeds maximum size",
+                ));
             }
         }
     }
@@ -1000,14 +1032,20 @@ async fn upload_blob(mut req: Request, env: &Env, vault_id: &str, hash: &str) ->
         .await
         .map_err(|e| ApiError::bad_request(format!("failed to read body: {e}")))?;
     if bytes.len() > MAX_CHUNK_BYTES {
-        return Err(ApiError::bad_request("ciphertext chunk exceeds maximum size"));
+        return Err(ApiError::bad_request(
+            "ciphertext chunk exceeds maximum size",
+        ));
     }
     let bucket = env
         .bucket("BLOBS")
         .map_err(|e| ApiError::internal(format!("R2 binding error: {e}")))?;
     let key = format!("vaults/{}/{}", vault_id, hash);
 
-    if let Some(existing) = bucket.head(&key).await.map_err(|e| ApiError::internal(e.to_string()))? {
+    if let Some(existing) = bucket
+        .head(&key)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
         let size = existing.size() as i64;
         let resp = do_internal_json(
             env,
@@ -1087,7 +1125,7 @@ async fn download_blob(req: Request, env: &Env, vault_id: &str, hash: &str) -> A
         return Err(ApiError::bad_request("invalid ciphertextSha256"));
     }
     // Register a 180-second download lease in the DO to protect against concurrent GC.
-    let _ = do_internal_json(
+    let lease_resp = do_internal_json(
         env,
         vault_id,
         Method::Post,
@@ -1095,6 +1133,9 @@ async fn download_blob(req: Request, env: &Env, vault_id: &str, hash: &str) -> A
         Some(&json!({ "hash": hash, "ttl_seconds": 180 })),
     )
     .await?;
+    if lease_resp.status_code() >= 400 {
+        return Ok(lease_resp);
+    }
     let bucket = env
         .bucket("BLOBS")
         .map_err(|e| ApiError::internal(format!("R2 binding error: {e}")))?;

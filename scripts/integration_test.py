@@ -237,6 +237,26 @@ def main():
     status, body, _ = request("GET", f"/vaults/{vid}/history/purge-status", token=access)
     expect(status == 200 and body["status"] in ("idle", "running"), "purge status readable")
 
+    # Regression: purging a deleted file's versions must not erase its
+    # delete tombstone from the changelog feed of offline devices.
+    gone_file = "fil_" + ulid()
+    status, body, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": device_id, "mutations": [
+        {**mutation, "file_id": gone_file, "base_revision": 0,
+         "path_hash": sha256_hex(b"docs/gone.md"), "encrypted_path": b64u(b"encrypted-gone-path")}
+    ]}, token=access)
+    expect(status == 200, "create file for tombstone purge test")
+    status, body, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": device_id, "mutations": [
+        {"op": "delete", "file_id": gone_file, "base_revision": 1}
+    ]}, token=access)
+    expect(status == 200, "delete file for tombstone purge test")
+    status, body, _ = request("POST", f"/vaults/{vid}/history/purge", {"mode": "deleted_only", "dry_run": False}, token=access)
+    expect(status == 202, "purge deleted_only accepted")
+    status, body, _ = request("GET", f"/vaults/{vid}/changes?after_cursor=0&limit=200", token=access)
+    tombstones = [c for c in body["changes"] if c["file_id"] == gone_file and c["op"] == "delete"]
+    expect(status == 200 and len(tombstones) == 1 and tombstones[0]["revision"] == 2
+           and tombstones[0]["deleted_at"] is not None,
+           "delete tombstone survives deleted_only purge in changes feed")
+
     # WebSocket realtime protocol test.
     asyncio.run(ws_test(vid, access, refresh, device_id, mutation, path_hash, other_file))
 

@@ -24,8 +24,16 @@ pub fn env_i64(env: &Env, key: &str, default: i64) -> i64 {
         .unwrap_or(default)
 }
 
-pub fn jwt_secret(env: &Env) -> String {
-    env_str(env, "JWT_SECRET", "dev-secret-change-me-in-production-9f2c1a7b")
+/// Fail closed: a missing, placeholder, or short JWT secret is a deployment
+/// error, never a reason to fall back to a publicly known value.
+pub fn jwt_secret(env: &Env) -> ApiResult<String> {
+    let secret = env_str(env, "JWT_SECRET", "");
+    if secret.len() < 32 || secret.starts_with("dev-secret") {
+        return Err(ApiError::internal(
+            "JWT_SECRET is not configured (set a random secret of at least 32 characters)",
+        ));
+    }
+    Ok(secret)
 }
 
 // ---------------------------------------------------------------------------
@@ -66,7 +74,11 @@ async fn subtle_derive_bits(password: &str, salt: &[u8], iterations: u32) -> Api
             &usages,
         )
         .map_err(map_js)?;
-    let key = JsFuture::from(promise.dyn_into::<js_sys::Promise>().map_err(|_| ApiError::internal("importKey did not return promise"))?)
+    let key = JsFuture::from(
+        promise
+            .dyn_into::<js_sys::Promise>()
+            .map_err(|_| ApiError::internal("importKey did not return promise"))?,
+    )
         .await
         .map_err(map_js)?;
 
@@ -80,7 +92,11 @@ async fn subtle_derive_bits(password: &str, salt: &[u8], iterations: u32) -> Api
     let promise = derive_bits
         .call3(&subtle, &params, &key, &JsValue::from(256u32))
         .map_err(map_js)?;
-    let result = JsFuture::from(promise.dyn_into::<js_sys::Promise>().map_err(|_| ApiError::internal("deriveBits did not return promise"))?)
+    let result = JsFuture::from(
+        promise
+            .dyn_into::<js_sys::Promise>()
+            .map_err(|_| ApiError::internal("deriveBits did not return promise"))?,
+    )
         .await
         .map_err(map_js)?;
     let bytes = Uint8Array::new(&result);
@@ -151,12 +167,10 @@ fn sign_hs256(secret: &str, data: &str) -> String {
 
 pub fn sign_jwt(secret: &str, claims: &Claims) -> ApiResult<String> {
     let header = serde_json::json!({"alg": "HS256", "typ": "JWT"});
-    let header_b64 = b64u_encode(
-        &serde_json::to_vec(&header).map_err(|e| ApiError::internal(e.to_string()))?,
-    );
-    let payload_b64 = b64u_encode(
-        &serde_json::to_vec(claims).map_err(|e| ApiError::internal(e.to_string()))?,
-    );
+    let header_b64 =
+        b64u_encode(&serde_json::to_vec(&header).map_err(|e| ApiError::internal(e.to_string()))?);
+    let payload_b64 =
+        b64u_encode(&serde_json::to_vec(claims).map_err(|e| ApiError::internal(e.to_string()))?);
     let signing_input = format!("{}.{}", header_b64, payload_b64);
     let sig = sign_hs256(secret, &signing_input);
     Ok(format!("{}.{}", signing_input, sig))
@@ -246,7 +260,7 @@ pub async fn authenticate(req: &Request, env: &Env) -> ApiResult<AuthContext> {
     if via_cookie && req.method() != Method::Get && req.method() != Method::Head {
         check_origin(req)?;
     }
-    let secret = jwt_secret(env);
+    let secret = jwt_secret(env)?;
     let claims =
         verify_jwt(&token, &secret, "access").map_err(|e| ApiError::unauthorized(e.to_string()))?;
 
@@ -260,9 +274,7 @@ pub async fn authenticate(req: &Request, env: &Env) -> ApiResult<AuthContext> {
              u.quota_bytes AS quota_bytes \
              FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?1",
         )
-        .bind(&[
-            JsValue::from_str(&claims.sid),
-        ])
+        .bind(&[JsValue::from_str(&claims.sid)])
         .map_err(|e| ApiError::internal(e.to_string()))?
         .first::<SessionAuthRow>(None)
         .await
@@ -271,7 +283,7 @@ pub async fn authenticate(req: &Request, env: &Env) -> ApiResult<AuthContext> {
     let Some(row) = row else {
         return Err(ApiError::session_revoked("session not found"));
     };
-    if row.revoked_at.is_some() || row.user_id != claims.sub {
+    if row.revoked_at.is_some() || row.expires_at <= now_ms() || row.user_id != claims.sub {
         return Err(ApiError::session_revoked("session revoked"));
     }
     Ok(AuthContext {
@@ -291,7 +303,6 @@ struct SessionAuthRow {
     device_id: String,
     platform: String,
     revoked_at: Option<i64>,
-    #[allow(dead_code)]
     expires_at: i64,
     quota_bytes: i64,
 }
@@ -301,9 +312,13 @@ pub async fn verify_turnstile(env: &Env, req: &Request, token: &str) -> ApiResul
         return Err(ApiError::bad_request("turnstile_token is required"));
     }
     let secret = env_str(env, "TURNSTILE_SECRET", "");
-    // Local development mode: when no Turnstile secret is configured, accept any non-empty token.
-    if secret.is_empty() || secret == "dev-bypass" {
+    if secret.is_empty() {
+        // Fail closed. Local development must opt in explicitly via
+        // ALLOW_DEV_BYPASS=1 in .dev.vars; never set it in production.
+        if env_str(env, "ALLOW_DEV_BYPASS", "") == "1" {
         return Ok(());
+    }
+        return Err(ApiError::internal("TURNSTILE_SECRET is not configured"));
     }
     let form = format!(
         "secret={}&response={}",

@@ -44,8 +44,6 @@
     "SYNC_TOKEN_TTL_SECONDS": "120",
     "SOCKET_AUTH_SECONDS": "900",
     "DEFAULT_RETENTION_DAYS": "30",
-    "DEFAULT_MAX_VERSIONS_PER_FILE": "30",
-    "JWT_SECRET": "dev-secret-change-me-in-production-9f2c1a7b",
-    "TURNSTILE_SECRET": ""
+    "DEFAULT_MAX_VERSIONS_PER_FILE": "30"
   }
 }

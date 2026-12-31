@@ -41,6 +41,10 @@ impl ApiError {
         Self::new(403, "forbidden", message)
     }
 
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(409, "conflict", message)
+    }
+
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(404, "not_found", message)
     }
@@ -98,7 +102,10 @@ impl ApiError {
         }
         let body = json!({ "error": Value::Object(err) });
         let mut resp = Response::from_json(&body).unwrap_or_else(|_| {
-            Response::error("{\"error\":{\"code\":\"internal_error\",\"message\":\"serialization failed\"}}", 500)
+            Response::error(
+                "{\"error\":{\"code\":\"internal_error\",\"message\":\"serialization failed\"}}",
+                500,
+            )
                 .unwrap_or_else(|_| Response::empty().unwrap())
         });
         resp = resp.with_status(self.status);
