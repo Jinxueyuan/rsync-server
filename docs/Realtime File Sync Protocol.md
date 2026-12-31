@@ -28,7 +28,7 @@
 | **Web 看板** | Cookie `access_token`（`HttpOnly; Secure; SameSite=Lax; Path=/api/v1`） | Cookie `refresh_token`（`HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth`） | 所有非 GET 请求强制校验 `Origin` 等于服务域名 |
 | **KMP 终端** | HTTP 请求头 `Authorization: Bearer <access_token>` | 请求体 JSON 字段 `refresh_token`（仅限 `/auth/refresh` 与 `/auth/logout`） | 无 Cookie，天然免疫 CSRF |
 
-- **Origin/CSRF 规则**（只比较 host，不比较 scheme 与端口）：`register`/`login` 携带 `Origin` 时必须与服务 host 相同；Cookie 鉴权的非 GET 请求、以及携带 Cookie 的 `logout`/`refresh`，必须携带同 host 的 `Origin`，缺失或不匹配返回 `403 forbidden`。
+- **Origin/CSRF 规则**（scheme、host、port 全部比对）：`register`/`login` 携带 `Origin` 时必须与服务 origin 完全相同；Cookie 鉴权的非 GET 请求、以及携带 Cookie 的 `logout`/`refresh`，必须携带同 origin 的 `Origin`，缺失或不匹配返回 `403 forbidden`。
 - **Web session 权限范围**：`platform == "web"` 的会话只能使用 auth 接口、dashboard 以及 `PATCH`/`DELETE /vaults/:vaultId`。同步数据面端点（创建 Vault、`key-envelope`、`sync-token`、blobs 上传/下载/missing、`commits`、`changes`、`versions`、`deleted`、`restore`、`history/purge`、`history/purge-status`、WebSocket）对 Web session 一律返回 `403 forbidden`，必须由 KMP 终端（`android`/`windows`）调用。
 - **令牌有效期**：Access Token 900 秒；Refresh Token 与 session 为 30 天**绝对过期**，刷新轮换不延长到期时间，到期后必须重新登录。
 
@@ -37,7 +37,7 @@
 1. **零明文原则**：服务端拒绝接收明文文件路径与未加密密钥。所有 `encrypted_path`、`encrypted_meta`、`wrapped_vault_key` 均固定为无填充 `base64url` 编码的 AEAD 密文。
 2. **算法固定值**：
    - 主密钥派生：`Argon2id`，推荐参数 `m_kib = 65536`、`t = 3`、`p = 1`、32 字节随机盐；服务端接受范围为 `m_kib` 16384..262144、`t` 2..5、`p` 1..4 且 `m_kib*t` ≤524288，超出返回 `400 bad_request`。
-   - 子密钥派生：`HKDF-SHA256`（`ContentKey`、`PathKey`、`PathMacKey`）。
+   - 子密钥派生：`HKDF-SHA256`（RFC 5869 完整 Extract+Expand）：`IKM = VaultKey`（32 字节），`salt = 32 字节全零`（RFC 5869 缺省），`PRK = HKDF-Extract(salt, IKM)`，`ContentKey = HKDF-Expand(PRK, info=UTF8("sync.v1.content"), 32)`，`PathKey = HKDF-Expand(PRK, info=UTF8("sync.v1.path"), 32)`，`PathMacKey = HKDF-Expand(PRK, info=UTF8("sync.v1.path_mac"), 32)`。注意 libsodium 的 `crypto_kdf_hkdf_sha256_*` 接口对应 Extract/Expand 两步，不得只做 Expand 直接以 VaultKey 为 PRK。
    - 认证加密：`XChaCha20-Poly1305`（24 字节 CSPRNG Nonce + 16 字节 Tag）。
 3. **密文块二进制格式**：`[version(1B)=0x01 | nonce(24B) | ciphertext | poly1305_tag(16B)]`，明文固定按 **2 MiB（2,097,152 字节）** 切块。服务端上传时校验首字节 `version == 0x01` 且总长度在 41..2,097,193 字节之间，不满足返回 `400 bad_request`。
 4. **CAS 哈希与字节数口径**：协议中全部 `sha256` 均为完整密文块字节流的 SHA-256（小写 64 位十六进制）；`ciphertext_bytes` 为密文块总字节数。
@@ -45,6 +45,7 @@
    - 内容块 AAD：`UTF8("sync.v1.chunk:") || UTF8(vault_id) || 0x00 || UTF8(file_id) || 0x00 || uint32_be(chunk_index)`
    - 路径密文 AAD：`UTF8("sync.v1.path:") || UTF8(vault_id) || 0x00 || UTF8(file_id)`
    - 元数据密文 AAD：`UTF8("sync.v1.meta:") || UTF8(vault_id) || 0x00 || UTF8(file_id)`
+   - VaultKey 封装 AAD（`key_version >= 2` 强制）：`UTF8("sync.v1.vault-key-wrap:") || UTF8(vault_id) || 0x00 || UTF8(user_id) || 0x00 || uint64_be(key_version)`；Recovery Key 封装 AAD：`UTF8("sync.v1.recovery-key-wrap:") || UTF8(vault_id) || 0x00 || UTF8(user_id) || 0x00 || uint64_be(key_version)`。`key_version == 1` 的存量信封无 AAD（历史兼容），客户端解封失败时应提示口令错误或信封被篡改；轮换到 `key_version >= 2` 后服务端调包/回滚信封会被 AEAD 校验当场发现。
 6. **路径盲索引**：明文路径经 UTF-8 NFC 规范化、正斜杠 `/` 分隔、去除首尾 `/` 后计算 `path_hash = hex_lower(HMAC-SHA256(PathMacKey, normalized_path))`。
 7. **加密扩展元数据（`encrypted_meta`）**：必填字段，加密前的明文 JSON 固定为：
    ```json
@@ -181,6 +182,19 @@
 
 ---
 
+### 2.5 邮箱验证与密码重置（部署者配置邮件后启用）
+
+部署者配置 `RESEND_API_KEY` 与 `EMAIL_FROM`（secret/vars）后启用；未配置时注册直接可用、忘记密码接口恒返回通用成功（不发送邮件），保持自托管零配置。token 为 32 字节随机值，服务端只存 SHA-256 哈希，一次性消费。
+
+- **注册**：启用邮件时 `POST /auth/register` 返回 `201 {"status":"verification_required"}` 且不签发 session，验证邮件链接为 `{origin}/verify-email?token=...`（24 小时有效）。未验证账号登录返回 `403 email_not_verified`（密码校验通过后才报）。
+- **`POST /auth/verify-email`** `{token}` → `200 {"status":"verified"}`；无效/过期/已用 `400`。
+- **`POST /auth/resend-verification`** `{email}` → 恒 `200 {"status":"ok"}`（IP 10 次/小时、邮箱 5 次/小时限流），不泄露账号存在性。
+- **`POST /auth/forgot-password`** `{email, turnstile_token}` → 恒 `200 {"status":"ok"}`，重置链接 `{origin}/reset-password?token=...`（1 小时有效）。
+- **`POST /auth/reset-password`** `{token, password}` → `200 {"status":"password_reset"}`，同时吊销该用户全部 session 并断开其 WebSocket。重置的是登录密码，不影响 E2EE 主口令与 VaultKey。
+- **refresh 重放标记**：检测到已轮换 refresh token 重放并吊销 session 时，该 session 的 `security_event` 置为 `refresh_replay_revoked`，`GET /auth/sessions` 返回该字段供客户端提示异常。
+
+---
+
 ## 3. Vault、密钥信封与看板统计接口
 
 ### 3.1 获取分 Vault 容量看板汇总（直读 D1）
@@ -239,10 +253,15 @@
     },
     "wrapped_vault_key": "base64url_ciphertext_with_tag...",
     "wrap_nonce": "base64url_24_bytes...",
-    "key_version": 1
+    "key_version": 1,
+    "recovery_wrapped_vault_key": "base64url_ciphertext_with_tag...",
+    "recovery_wrap_nonce": "base64url_24_bytes..."
   }
 }
 ```
+> `recovery_wrapped_vault_key`/`recovery_wrap_nonce` 为可选字段：创建 Vault 时客户端用 Recovery Key 封装同一 VaultKey 后一并提交（两者同有或同无，分别解码 48/24 字节），丢主口令时凭 Recovery Key 解封。未提交时响应不含这两字段。
+
+**密钥轮换**：`PUT /api/v1/vaults/:vaultId/key-envelope`（仅 KMP 终端），请求体 `{expected_key_version, key_envelope}`，要求 `key_envelope.key_version == expected_key_version + 1`，服务端以 CAS 更新信封（`key_version` 不匹配返回 `409 conflict`），成功返回 `200` 与新信封。轮换场景：改主口令（同 VaultKey 换 MasterKey 重新封装）、VaultKey 泄露（生成新 VaultKey；存量密文块仍由旧 VaultKey 派生子密钥加密，客户端须双钥过渡：新写入用新钥、旧块解密保留旧钥直至重加密完成）。`key_version >= 2` 的封装必须使用 §1.3 的 AAD 绑定。
 
 **响应（`201 Created`）**：返回新建的 Vault 元数据对象（含 `id` 与 `created_at`）。
 
@@ -576,7 +595,7 @@
 
 - **连接地址**：`wss://<host>/api/v1/vaults/:vaultId/ws`
 - **子协议鉴权头**：`Sec-WebSocket-Protocol: sync.v1, sync.auth.<sync_token>`。必须包含 `sync.v1` 且只能有一个 `sync.auth.*`，否则握手失败。
-- **服务端响应**：校验 `sync_token` 签名、有效期（默认 120 秒）与 `vault_id` 一致性后，调用 `state.accept_web_socket(ws)` 并返回选中子协议 `sync.v1`。
+- **服务端响应**：校验 `sync_token` 签名、有效期（默认 120 秒）与 `vault_id` 一致性后，调用 `state.accept_web_socket(ws)` 并返回选中子协议 `sync.v1`。sync token 带 `jti` 且**握手一次性消费**：同一 token 第二次握手返回 `401`，重连须重新签发；同一连接内 `reauthenticate` 可复用当前 token 续期。
 - **握手失败形态**：返回 HTTP 错误（`400` 子协议不合规、`401` token 无效/过期、`403` session 吊销或 Web session），不是 WebSocket close code；客户端按 HTTP 状态处理，不要等 close 帧。
 
 ### 6.2 零唤醒休眠心跳规范

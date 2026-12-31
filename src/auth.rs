@@ -194,6 +194,9 @@ pub struct Claims {
     pub exp: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vlt: Option<String>,
+    /// One-time id for sync tokens: consumed at WS handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jti: Option<String>,
 }
 
 fn sign_hs256(secret: &str, data: &str) -> String {
@@ -486,6 +489,7 @@ mod tests {
             iat: exp - 900,
             exp,
             vlt: None,
+            jti: None,
         }
     }
 

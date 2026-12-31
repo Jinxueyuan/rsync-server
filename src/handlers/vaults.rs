@@ -10,6 +10,8 @@ pub(super) struct VaultRow {
     wrapped_vault_key: String,
     wrap_nonce: String,
     key_version: i64,
+    recovery_wrapped_key: Option<String>,
+    recovery_wrap_nonce: Option<String>,
     used_bytes: i64,
     current_bytes: i64,
     history_bytes: i64,
@@ -44,14 +46,21 @@ impl VaultRow {
     fn key_envelope(&self) -> Value {
         let kdf_params: Value =
             serde_json::from_str(&self.kdf_params_json).unwrap_or_else(|_| json!({}));
-        json!({
+        let mut envelope = json!({
             "kdf_algorithm": self.kdf_algorithm,
             "kdf_salt": self.kdf_salt,
             "kdf_params": kdf_params,
             "wrapped_vault_key": self.wrapped_vault_key,
             "wrap_nonce": self.wrap_nonce,
             "key_version": self.key_version
-        })
+        });
+        if let (Some(wrapped), Some(nonce)) =
+            (&self.recovery_wrapped_key, &self.recovery_wrap_nonce)
+        {
+            envelope["recovery_wrapped_vault_key"] = json!(wrapped);
+            envelope["recovery_wrap_nonce"] = json!(nonce);
+        }
+        envelope
     }
 }
 
@@ -87,6 +96,8 @@ pub(super) async fn authenticate_vault(
         v_wrapped_vault_key: Option<String>,
         v_wrap_nonce: Option<String>,
         v_key_version: Option<i64>,
+        v_recovery_wrapped_key: Option<String>,
+        v_recovery_wrap_nonce: Option<String>,
         v_used_bytes: Option<i64>,
         v_current_bytes: Option<i64>,
         v_history_bytes: Option<i64>,
@@ -109,7 +120,10 @@ pub(super) async fn authenticate_vault(
              v.kdf_algorithm AS v_kdf_algorithm, v.kdf_salt AS v_kdf_salt, \
              v.kdf_params_json AS v_kdf_params_json, \
              v.wrapped_vault_key AS v_wrapped_vault_key, v.wrap_nonce AS v_wrap_nonce, \
-             v.key_version AS v_key_version, v.used_bytes AS v_used_bytes, \
+             v.key_version AS v_key_version, \
+             v.recovery_wrapped_key AS v_recovery_wrapped_key, \
+             v.recovery_wrap_nonce AS v_recovery_wrap_nonce, \
+             v.used_bytes AS v_used_bytes, \
              v.current_bytes AS v_current_bytes, v.history_bytes AS v_history_bytes, \
              v.reclaiming_bytes AS v_reclaiming_bytes, v.file_count AS v_file_count, \
              v.version_count AS v_version_count, v.retention_days AS v_retention_days, \
@@ -151,6 +165,8 @@ pub(super) async fn authenticate_vault(
         wrapped_vault_key: row.v_wrapped_vault_key.unwrap_or_default(),
         wrap_nonce: row.v_wrap_nonce.unwrap_or_default(),
         key_version: row.v_key_version.unwrap_or(0),
+        recovery_wrapped_key: row.v_recovery_wrapped_key,
+        recovery_wrap_nonce: row.v_recovery_wrap_nonce,
         used_bytes: row.v_used_bytes.unwrap_or(0),
         current_bytes: row.v_current_bytes.unwrap_or(0),
         history_bytes: row.v_history_bytes.unwrap_or(0),
@@ -286,6 +302,29 @@ pub(super) fn validate_key_envelope(envelope: &KeyEnvelope) -> ApiResult<()> {
     if nonce.len() != 24 {
         return Err(ApiError::bad_request("wrap_nonce must decode to 24 bytes"));
     }
+    match (
+        &envelope.recovery_wrapped_vault_key,
+        &envelope.recovery_wrap_nonce,
+    ) {
+        (Some(wrapped), Some(nonce)) => {
+            if b64u_decode(wrapped)?.len() != 48 {
+                return Err(ApiError::bad_request(
+                    "recovery_wrapped_vault_key must decode to 48 bytes",
+                ));
+            }
+            if b64u_decode(nonce)?.len() != 24 {
+                return Err(ApiError::bad_request(
+                    "recovery_wrap_nonce must decode to 24 bytes",
+                ));
+            }
+        }
+        (None, None) => {}
+        _ => {
+            return Err(ApiError::bad_request(
+                "recovery_wrapped_vault_key and recovery_wrap_nonce must be provided together",
+            ))
+        }
+    }
     if !(1..=1000).contains(&envelope.key_version) {
         return Err(ApiError::bad_request(
             "key_version must be between 1 and 1000",
@@ -384,10 +423,11 @@ pub(super) async fn create_vault(mut req: Request, env: &Env) -> ApiResult<Respo
     ensure_unique_vault_name(&db, &auth.user_id, &name, None).await?;
     db.prepare(
         "INSERT INTO vaults (id, user_id, name, kdf_algorithm, kdf_salt, kdf_params_json, \
-         wrapped_vault_key, wrap_nonce, key_version, used_bytes, current_bytes, history_bytes, \
+         wrapped_vault_key, wrap_nonce, key_version, recovery_wrapped_key, recovery_wrap_nonce, \
+         used_bytes, current_bytes, history_bytes, \
          reclaiming_bytes, file_count, version_count, retention_days, max_versions, \
          last_synced_at, deleted_at, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, 0, 0, 0, 0, ?10, ?11, NULL, NULL, ?12)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0, 0, 0, 0, 0, ?12, ?13, NULL, NULL, ?14)",
     )
     .bind(&[
         js(&vault_id),
@@ -399,6 +439,14 @@ pub(super) async fn create_vault(mut req: Request, env: &Env) -> ApiResult<Respo
         js(&envelope.wrapped_vault_key),
         js(&envelope.wrap_nonce),
         ji(envelope.key_version),
+        match &envelope.recovery_wrapped_vault_key {
+            Some(v) => js(v),
+            None => JsValue::NULL,
+        },
+        match &envelope.recovery_wrap_nonce {
+            Some(v) => js(v),
+            None => JsValue::NULL,
+        },
         ji(retention_days),
         ji(max_versions),
         ji(now),
@@ -423,6 +471,8 @@ pub(super) async fn create_vault(mut req: Request, env: &Env) -> ApiResult<Respo
         wrapped_vault_key: envelope.wrapped_vault_key,
         wrap_nonce: envelope.wrap_nonce,
         key_version: envelope.key_version,
+        recovery_wrapped_key: envelope.recovery_wrapped_vault_key,
+        recovery_wrap_nonce: envelope.recovery_wrap_nonce,
         used_bytes: 0,
         current_bytes: 0,
         history_bytes: 0,
@@ -448,6 +498,73 @@ pub(super) async fn get_key_envelope(
         &json!({
             "vault_id": row.id,
             "key_envelope": row.key_envelope()
+        }),
+        200,
+    ))
+}
+
+/// Key rotation: replace the envelope with key_version = expected + 1,
+/// compare-and-swap on the current version so concurrent rotations from
+/// two devices cannot silently overwrite each other.
+pub(super) async fn put_key_envelope(
+    mut req: Request,
+    env: &Env,
+    vault_id: &str,
+) -> ApiResult<Response> {
+    let (auth, _row) = authenticate_vault(&req, env, vault_id).await?;
+    auth.require_native()?;
+    let body: UpdateKeyEnvelopeRequest = parse_body(&mut req).await?;
+    validate_key_envelope(&body.key_envelope)?;
+    if body.key_envelope.key_version != body.expected_key_version + 1 {
+        return Err(ApiError::bad_request(
+            "key_envelope.key_version must be expected_key_version + 1",
+        ));
+    }
+    let envelope = &body.key_envelope;
+    let kdf_params_json = serde_json::to_string(&envelope.kdf_params)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let db = env.d1("DB").map_err(db_err)?;
+    let result = db_run(
+        &db,
+        "UPDATE vaults SET kdf_algorithm = ?1, kdf_salt = ?2, kdf_params_json = ?3, \
+         wrapped_vault_key = ?4, wrap_nonce = ?5, key_version = ?6, \
+         recovery_wrapped_key = ?7, recovery_wrap_nonce = ?8 \
+         WHERE id = ?9 AND key_version = ?10 AND deleted_at IS NULL",
+        &[
+            js(&envelope.kdf_algorithm),
+            js(&envelope.kdf_salt),
+            js(&kdf_params_json),
+            js(&envelope.wrapped_vault_key),
+            js(&envelope.wrap_nonce),
+            ji(envelope.key_version),
+            match &envelope.recovery_wrapped_vault_key {
+                Some(v) => js(v),
+                None => JsValue::NULL,
+            },
+            match &envelope.recovery_wrap_nonce {
+                Some(v) => js(v),
+                None => JsValue::NULL,
+            },
+            js(vault_id),
+            ji(body.expected_key_version),
+        ],
+    )
+    .await?;
+    let changed = result
+        .meta()
+        .ok()
+        .flatten()
+        .and_then(|m| m.changes)
+        .unwrap_or(0);
+    if changed == 0 {
+        return Err(ApiError::conflict(
+            "key_version has changed; refetch the envelope and retry",
+        ));
+    }
+    Ok(json_response(
+        &json!({
+            "vault_id": vault_id,
+            "key_envelope": serde_json::to_value(envelope)?
         }),
         200,
     ))
@@ -622,6 +739,7 @@ pub(super) async fn issue_sync_token(
         iat: now / 1000,
         exp: now / 1000 + ttl,
         vlt: Some(vault_id.to_string()),
+        jti: Some(new_id("jti")),
     };
     let token = sign_jwt(&jwt_secret(env)?, &claims)?;
     let url = req.url().map_err(|_| ApiError::internal("invalid url"))?;
@@ -664,6 +782,8 @@ mod tests {
             wrapped_vault_key: crate::util::b64u_encode(&[9u8; 48]),
             wrap_nonce: crate::util::b64u_encode(&[3u8; 24]),
             key_version: 1,
+            recovery_wrapped_vault_key: None,
+            recovery_wrap_nonce: None,
         }
     }
 

@@ -204,6 +204,10 @@ async fn dispatch(req: Request, env: &Env) -> ApiResult<Response> {
         (Method::Post, ["auth", "login"]) => login(req, env).await,
         (Method::Post, ["auth", "refresh"]) => refresh(req, env).await,
         (Method::Post, ["auth", "logout"]) => logout(req, env).await,
+        (Method::Post, ["auth", "verify-email"]) => verify_email(req, env).await,
+        (Method::Post, ["auth", "resend-verification"]) => resend_verification(req, env).await,
+        (Method::Post, ["auth", "forgot-password"]) => forgot_password(req, env).await,
+        (Method::Post, ["auth", "reset-password"]) => reset_password(req, env).await,
         (Method::Get, ["auth", "sessions"]) => list_sessions(req, env).await,
         (Method::Delete, ["auth", "sessions", session_id]) => {
             revoke_session(req, env, session_id).await
@@ -212,6 +216,9 @@ async fn dispatch(req: Request, env: &Env) -> ApiResult<Response> {
         (Method::Post, ["vaults"]) => create_vault(req, env).await,
         (Method::Get, ["vaults", vault_id, "key-envelope"]) => {
             get_key_envelope(req, env, vault_id).await
+        }
+        (Method::Put, ["vaults", vault_id, "key-envelope"]) => {
+            put_key_envelope(req, env, vault_id).await
         }
         (Method::Patch, ["vaults", vault_id]) => patch_vault(req, env, vault_id).await,
         (Method::Delete, ["vaults", vault_id]) => delete_vault(req, env, vault_id).await,

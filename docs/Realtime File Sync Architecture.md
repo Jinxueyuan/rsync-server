@@ -58,11 +58,12 @@ flowchart LR
 
 1. **主口令与恢复密钥**：用户在 KMP 终端创建首个 Vault 时设置独立 E2EE 主口令，终端同时生成 256-bit 随机 Recovery Key（以 Base32 分组展示供用户离线备份）。服务端不具备重置或恢复 E2EE 密钥的能力。
 2. **MasterKey 派生**：终端使用 **Argon2id** 固定参数（`m_kib = 65536`、`t = 3`、`p = 1`、32 字节 CSPRNG `kdf_salt`）从主口令派生 32 字节 `MasterKey`。
-3. **VaultKey 封装**：每个 Vault 在终端本地生成独立的 32 字节 CSPRNG `VaultKey`，使用 `XChaCha20-Poly1305`（24 字节随机 `wrap_nonce`，密钥为 `MasterKey`）封装为 `wrapped_vault_key` 存入 D1。新设备登录后拉取密钥信封并在本地输入主口令解封 `VaultKey`，AEAD Tag 校验失败即判定口令错误。
+3. **VaultKey 封装**：每个 Vault 在终端本地生成独立的 32 字节 CSPRNG `VaultKey`，使用 `XChaCha20-Poly1305`（24 字节随机 `wrap_nonce`，密钥为 `MasterKey`）封装为 `wrapped_vault_key` 存入 D1；同时用 Recovery Key 封装同一 VaultKey 为 `recovery_wrapped_vault_key`（可选）。`key_version >= 2` 时封装 AAD 绑定 `vault_id || user_id || key_version`（见协议 §1.3），服务端调包/回滚信封会被发现。密钥轮换经 `PUT /vaults/:vaultId/key-envelope` 以 CAS 更新信封（`key_version` 递增），VaultKey 泄露时换新钥并双钥过渡重加密。新设备登录后拉取密钥信封并在本地输入主口令解封 `VaultKey`，AEAD Tag 校验失败即判定口令错误或信封被篡改。
 4. **子密钥隔离派生（HKDF-SHA256）**：终端从 `VaultKey` 派生三把专用子密钥：
-   - `ContentKey = HKDF-Expand(VaultKey, info = "sync.v1.content", len = 32)`：加密文件内容分块。
-   - `PathKey = HKDF-Expand(VaultKey, info = "sync.v1.path", len = 32)`：加密文件路径与文件扩展元数据。
-   - `PathMacKey = HKDF-Expand(VaultKey, info = "sync.v1.path_mac", len = 32)`：计算路径盲索引 `path_hash`。
+   - 完整 RFC 5869：`PRK = HKDF-Extract(salt = 32 字节全零, IKM = VaultKey)`，再 Expand。不得只做 Expand 以 VaultKey 直接作 PRK（libsodium 需调用 extract+expand 两步接口）。
+   - `ContentKey = HKDF-Expand(PRK, info = "sync.v1.content", len = 32)`：加密文件内容分块。
+   - `PathKey = HKDF-Expand(PRK, info = "sync.v1.path", len = 32)`：加密文件路径与文件扩展元数据。
+   - `PathMacKey = HKDF-Expand(PRK, info = "sync.v1.path_mac", len = 32)`：计算路径盲索引 `path_hash`。
 
 ### 3.2 分块加密、路径规范化与防篡改绑定
 

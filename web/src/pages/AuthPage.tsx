@@ -18,7 +18,7 @@ const TURNSTILE_SITE_KEY = import.meta.env.VITE_TURNSTILE_SITE_KEY as string | u
 // at build time. Without a site key (local development) it falls back to a
 // manual token field, which only works when the worker runs with
 // ALLOW_DEV_BYPASS=1 in .dev.vars.
-function TurnstileField({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+export function TurnstileField({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (!TURNSTILE_SITE_KEY || !ref.current) return
@@ -96,7 +96,7 @@ export function AuthPage({
     try {
       const deviceId = stableDeviceId()
       const deviceName = `${navigator.platform || 'Web'} Browser`
-      await api(`/auth/${mode}`, {
+      const resp = await api<{ status?: string }>(`/auth/${mode}`, {
         method: 'POST',
         body: JSON.stringify({
           email,
@@ -107,6 +107,10 @@ export function AuthPage({
           platform: 'web',
         }),
       }, false)
+      if (resp?.status === 'verification_required') {
+        setError('注册成功，验证邮件已发送，请查收邮箱完成验证后再登录。')
+        return
+      }
       onSuccess()
     } catch (err) {
       setError((err as ApiError).message)
@@ -154,7 +158,11 @@ export function AuthPage({
         </form>
         <div className="mt-4 text-center text-sm text-slate-400">
           {mode === 'login' ? (
-            <button className="text-emerald-400 hover:underline" onClick={() => navigate('/register')}>没有账号？前往注册</button>
+            <>
+              <button className="text-emerald-400 hover:underline" onClick={() => navigate('/register')}>没有账号？前往注册</button>
+              <span className="mx-2 text-slate-600">·</span>
+              <button className="text-emerald-400 hover:underline" onClick={() => navigate('/forgot-password')}>忘记密码</button>
+            </>
           ) : (
             <button className="text-emerald-400 hover:underline" onClick={() => navigate('/login')}>已有账号？前往登录</button>
           )}

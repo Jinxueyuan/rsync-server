@@ -167,6 +167,33 @@ def main():
     status, body, _ = request("GET", f"/vaults/{vid}/key-envelope", token=access)
     expect(status == 200 and body["key_envelope"]["kdf_salt"] == envelope["kdf_salt"], "key envelope retrieved")
 
+    # Key rotation: PUT envelope v2 (with recovery envelope) via CAS.
+    rotated = {**envelope, "key_version": 2,
+               "wrapped_vault_key": b64u(os.urandom(48)),
+               "recovery_wrapped_vault_key": b64u(os.urandom(48)),
+               "recovery_wrap_nonce": b64u(os.urandom(24))}
+    status, body, _ = request("PUT", f"/vaults/{vid}/key-envelope",
+        {"expected_key_version": 1, "key_envelope": rotated}, token=access)
+    expect(status == 200 and body["key_envelope"]["key_version"] == 2
+           and body["key_envelope"]["recovery_wrapped_vault_key"] == rotated["recovery_wrapped_vault_key"],
+           "key envelope rotation 1->2")
+    status, body, _ = request("PUT", f"/vaults/{vid}/key-envelope",
+        {"expected_key_version": 1, "key_envelope": rotated}, token=access)
+    expect(status == 409, "key envelope rotation CAS mismatch 409")
+    status, body, _ = request("GET", f"/vaults/{vid}/key-envelope", token=access)
+    expect(status == 200 and body["key_envelope"]["key_version"] == 2
+           and "recovery_wrap_nonce" in body["key_envelope"],
+           "rotated envelope with recovery fields retrieved")
+
+    # Email flows without Resend configured: generic responses only.
+    status, body, _ = request("POST", "/auth/forgot-password",
+        {"email": reg["email"], "turnstile_token": "dev"})
+    expect(status == 200 and body["status"] == "ok", "forgot-password generic 200 without email config")
+    status, body, _ = request("POST", "/auth/resend-verification", {"email": reg["email"]})
+    expect(status == 200 and body["status"] == "ok", "resend-verification generic 200")
+    status, body, _ = request("POST", "/auth/verify-email", {"token": "invalid-token"})
+    expect(status == 400, "verify-email invalid token 400")
+
     status, body, _ = request("PATCH", f"/vaults/{vid}", {"name": "Renamed", "retention_days": 7, "max_versions": 5}, token=access)
     expect(status == 200 and body["retention_days"] == 7 and body["max_versions"] == 5, "vault patched")
 
@@ -400,6 +427,20 @@ async def ws_test(vid, access, refresh, device_id, mutation, path_hash, other_fi
                     reauth = msg
                     break
             expect(reauth is not None and reauth["reauthenticateAfterMs"] == 840000, "ws reauthenticated")
+
+            # Sync tokens are single-use at handshake: replaying the first
+            # token for a second connection must be rejected.
+            reused = False
+            try:
+                async with websockets.connect(
+                    ws_url,
+                    subprotocols=["sync.v1", f"sync.auth.{tok['sync_token']}"],
+                    additional_headers={"Origin": "http://127.0.0.1:8787"},
+                ):
+                    reused = True
+            except Exception:
+                reused = False
+            expect(not reused, "sync token reuse at handshake rejected")
     except Exception as e:
         print("WS TEST FAILED:", type(e).__name__, e)
         raise

@@ -45,6 +45,41 @@ pub struct KeyEnvelope {
     pub wrapped_vault_key: String,
     pub wrap_nonce: String,
     pub key_version: i64,
+    /// VaultKey additionally wrapped with the recovery key, so a lost
+    /// passphrase does not mean lost data. Both fields or neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_wrapped_vault_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_wrap_nonce: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateKeyEnvelopeRequest {
+    pub expected_key_version: i64,
+    pub key_envelope: KeyEnvelope,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VerifyEmailRequest {
+    pub token: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResendVerificationRequest {
+    pub email: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ForgotPasswordRequest {
+    pub email: String,
+    #[serde(default)]
+    pub turnstile_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResetPasswordRequest {
+    pub token: String,
+    pub password: String,
 }
 
 #[derive(Debug, Deserialize)]

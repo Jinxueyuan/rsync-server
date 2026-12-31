@@ -461,6 +461,12 @@ impl DurableObject for SyncCoordinator {
             "DELETE FROM changelog WHERE created_at < ? AND cursor < (SELECT COALESCE(MAX(cursor), 0) FROM changelog)",
             vec![sv_i(now - CHANGELOG_RETENTION_MS)],
         );
+        // Drop consumed sync-token ids once the token itself has expired.
+        let _ = sql_exec(
+            &sql,
+            "DELETE FROM kv WHERE k LIKE 'jti:%' AND CAST(v AS INTEGER) < ?",
+            vec![sv_i(now / 1000)],
+        );
 
         // Handlers running during this alarm's awaits may have set an
         // earlier wakeup (stats flush, GC) that the final set/delete below

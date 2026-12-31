@@ -74,6 +74,16 @@ impl SyncCoordinator {
             _ => return Err(ApiError::session_revoked("session revoked")),
         }
 
+        // Sync tokens are single-use at handshake (jti consumed here);
+        // reauthenticate may reuse a token, and pre-jti tokens still work.
+        if let Some(jti) = &claims.jti {
+            let sql = self.state.storage().sql();
+            let key = format!("jti:{jti}");
+            if kv_get(&sql, &key).ok().flatten().is_some() {
+                return Err(ApiError::session_revoked("sync token already used"));
+            }
+            let _ = kv_set(&sql, &key, &claims.exp.to_string());
+        }
         if self.state.get_websockets().len() >= 20 {
             return Err(ApiError::new(
                 429,
