@@ -128,7 +128,10 @@ export function AuthPage({
   return (
     <div className="min-h-screen flex items-center justify-center p-6">
       <div className="w-full max-w-md rounded-2xl bg-slate-900/80 border border-slate-800 p-8 shadow-xl">
-        <h1 className="text-3xl font-bold text-emerald-400">rsync</h1>
+        <div className="flex items-center gap-3">
+          <img src="/favicon.svg" alt="rsync logo" className="h-11 w-11 rounded-xl" />
+          <h1 className="text-3xl font-bold text-emerald-400">rsync</h1>
+        </div>
         <p className="mt-1 text-sm text-slate-400">零知识端到端加密 · Web 容量看板</p>
         {mode === 'register' && !registrationEnabled ? (
           <p className="mt-6 text-sm text-slate-400">本站已关闭注册。</p>
