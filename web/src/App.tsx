@@ -19,6 +19,9 @@ const ResendVerificationPage = lazy(() =>
 const SessionsPage = lazy(() =>
   import('./pages/SessionsPage').then((m) => ({ default: m.SessionsPage }))
 )
+const AdminPage = lazy(() =>
+  import('./pages/AdminPage').then((m) => ({ default: m.AdminPage }))
+)
 
 function usePath() {
   const [path, setPath] = useState(window.location.pathname)
@@ -47,7 +50,7 @@ export default function App() {
   }, [navigate])
 
   useEffect(() => {
-    if (path === '/verify-email' || path === '/reset-password' || path === '/forgot-password' || path === '/resend-verification') {
+    if (path === '/verify-email' || path === '/reset-password' || path === '/forgot-password' || path === '/resend-verification' || path === '/admin') {
       setAuthenticated(false)
       return
     }
@@ -80,6 +83,13 @@ export default function App() {
   }
   if (authenticated === null) {
     return <div className="p-8 text-slate-400">正在验证会话…</div>
+  }
+  if (path === '/admin') {
+    return (
+      <Suspense fallback={<div className="p-8 text-slate-400">加载中…</div>}>
+        <AdminPage navigate={navigate} />
+      </Suspense>
+    )
   }
   if (path === '/verify-email' || path === '/reset-password' || path === '/forgot-password' || path === '/resend-verification') {
     return (
