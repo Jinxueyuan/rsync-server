@@ -112,15 +112,23 @@ export function ForgotPasswordPage({ navigate }: { navigate: (to: string) => voi
   const [turnstile, setTurnstile] = useState('')
   const [busy, setBusy] = useState(false)
   const [sent, setSent] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
     setBusy(true)
+    setError(null)
     try {
       await api('/auth/forgot-password', {
         method: 'POST',
         body: JSON.stringify({ email, turnstile_token: turnstile }),
-      }, false).catch(() => undefined)
+      }, false)
       setSent(true)
+    } catch (err) {
+      // Surface Turnstile/rate-limit failures instead of pretending the
+      // mail was sent; the generic success text only covers unknown
+      // emails, which the server already hides behind a 200.
+      setError(err instanceof ApiError ? err.message : '发送失败，请稍后重试')
+      setTurnstile('')
     } finally {
       setBusy(false)
     }
@@ -153,6 +161,7 @@ export function ForgotPasswordPage({ navigate }: { navigate: (to: string) => voi
             />
           </div>
           <TurnstileField value={turnstile} onChange={setTurnstile} />
+          {error && <p className="text-sm text-red-300">{error}</p>}
           <button
             disabled={busy}
             className="w-full rounded-lg bg-emerald-400 py-2 font-semibold text-slate-950 hover:bg-emerald-300 disabled:opacity-50"
