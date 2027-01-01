@@ -404,6 +404,108 @@ def main():
     expect(commit_statuses == [200, 409],
            f"concurrent commit exactly one winner: {commit_statuses}")
 
+    # Commit idempotency_key: replaying the same commit with the same key
+    # returns the cached 200 response instead of 409 stale_revision/path_conflict.
+    idem_file = "fil_" + ulid()
+    idem_key = "idem-" + ulid()
+    idem_payload = {
+        "device_id": device_id,
+        "idempotency_key": idem_key,
+        "mutations": [
+            {
+                **mutation,
+                "file_id": idem_file,
+                "base_revision": 0,
+                "path_hash": sha256_hex(b"docs/idempotent.md"),
+                "encrypted_path": b64u(b"encrypted-idempotent-path"),
+            }
+        ],
+    }
+    status, idem_first, _ = request("POST", f"/vaults/{vid}/commits", idem_payload, token=access)
+    expect(status == 200, "idempotent commit initial request succeeds")
+    status, idem_replay, _ = request("POST", f"/vaults/{vid}/commits", idem_payload, token=access)
+    expect(
+        status == 200
+        and idem_replay["cursor"] == idem_first["cursor"]
+        and idem_replay["results"] == idem_first["results"],
+        "idempotent commit replay returns cached response",
+    )
+    status, _, _ = request(
+        "POST",
+        f"/vaults/{vid}/commits",
+        {**idem_payload, "idempotency_key": "   "},
+        token=access,
+    )
+    expect(status == 400, "blank idempotency_key rejected with 400")
+
+    # Paginated active-file snapshot: covers all active files, excludes
+    # deleted tombstones, and hands off cleanly to /changes via snapshot_cursor.
+    snap_files = []
+    snap_cursor = None
+    after_fid = None
+    while True:
+        q = f"/vaults/{vid}/snapshot?limit=2" + (f"&after_file_id={after_fid}" if after_fid else "")
+        status, snap, _ = request("GET", q, token=access)
+        expect(status == 200 and "snapshot_cursor" in snap, "snapshot page 200")
+        if snap_cursor is None:
+            snap_cursor = snap["snapshot_cursor"]
+        snap_files.extend(snap["files"])
+        if not snap["has_more"]:
+            expect(snap["next_after_file_id"] is None, "snapshot last page next_after_file_id is null")
+            break
+        after_fid = snap["next_after_file_id"]
+        expect(after_fid is not None, "snapshot non-final page has next_after_file_id")
+    snap_ids = {f["file_id"] for f in snap_files}
+    expect(idem_file in snap_ids and race_file in snap_ids, "snapshot contains active files")
+    expect(gone_file not in snap_ids, "snapshot excludes deleted files")
+    status, tail_changes, _ = request("GET", f"/vaults/{vid}/changes?after_cursor={snap_cursor}&limit=20", token=access)
+    expect(status == 200 and tail_changes["changes"] == [], "changes after snapshot_cursor is empty when quiescent")
+
+    # Web dashboard permissions: web session may poll purge-status and run
+    # vault-wide history/purge, but is blocked from file_history and /snapshot.
+    import http.client
+    web_conn = http.client.HTTPConnection("127.0.0.1", 8787, timeout=15)
+    web_login_body = json.dumps({
+        **reg,
+        "device_id": "dev_" + ulid(),
+        "device_name": "Web Dashboard Test",
+        "platform": "web",
+    }).encode()
+    web_conn.request(
+        "POST",
+        "/api/v1/auth/login",
+        body=web_login_body,
+        headers={"Content-Type": "application/json", "Origin": "http://127.0.0.1:8787"},
+    )
+    web_resp = web_conn.getresponse()
+    web_resp.read()
+    web_cookies = web_resp.headers.get_all("Set-Cookie") or []
+    web_conn.close()
+    web_access_cookie = next((c for c in web_cookies if c.startswith("access_token=")), None)
+    expect(web_resp.status == 200 and web_access_cookie is not None, "web session login for purge permission test")
+    web_cookie_hdr = {
+        "Cookie": web_access_cookie.split(";")[0],
+        "Origin": "http://127.0.0.1:8787",
+    }
+    status, body, _ = request("GET", f"/vaults/{vid}/history/purge-status", headers=web_cookie_hdr)
+    expect(status == 200 and body["status"] in ("idle", "running"), "web session can read history/purge-status")
+    status, body, _ = request(
+        "POST",
+        f"/vaults/{vid}/history/purge",
+        {"mode": "all_history", "dry_run": True},
+        headers=web_cookie_hdr,
+    )
+    expect(status == 200 and body["status"] == "dry_run", "web session can run vault-wide history/purge")
+    status, _, _ = request(
+        "POST",
+        f"/vaults/{vid}/history/purge",
+        {"mode": "file_history", "file_id": idem_file, "version_ids": ["ver_" + ulid()], "dry_run": True},
+        headers=web_cookie_hdr,
+    )
+    expect(status == 403, "web session blocked from file_history purge")
+    status, _, _ = request("GET", f"/vaults/{vid}/snapshot", headers=web_cookie_hdr)
+    expect(status == 403, "web session blocked from native-only /snapshot")
+
     # WebSocket realtime protocol test.
     asyncio.run(ws_test(vid, access, refresh, device_id, mutation, path_hash, other_file, reg))
 
