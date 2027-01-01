@@ -288,6 +288,7 @@ async fn send_verification_email(
 }
 
 pub(super) async fn verify_email(mut req: Request, env: &Env) -> ApiResult<Response> {
+    check_origin_if_present(&req)?;
     let body: VerifyEmailRequest = parse_body(&mut req).await?;
     let db = env.d1("DB").map_err(db_err)?;
     let user_id = consume_email_token(&db, &body.token, "verify").await?;
@@ -304,6 +305,7 @@ pub(super) async fn verify_email(mut req: Request, env: &Env) -> ApiResult<Respo
 }
 
 pub(super) async fn resend_verification(mut req: Request, env: &Env) -> ApiResult<Response> {
+    check_origin_if_present(&req)?;
     let body: ResendVerificationRequest = parse_body(&mut req).await?;
     let email = body.email.trim().to_lowercase();
     let db = env.d1("DB").map_err(db_err)?;
@@ -386,6 +388,7 @@ pub(super) async fn forgot_password(mut req: Request, env: &Env) -> ApiResult<Re
 }
 
 pub(super) async fn reset_password(mut req: Request, env: &Env) -> ApiResult<Response> {
+    check_origin_if_present(&req)?;
     let body: ResetPasswordRequest = parse_body(&mut req).await?;
     if body.password.chars().count() < 12 || body.password.len() > 1024 {
         return Err(ApiError::bad_request(
@@ -393,6 +396,13 @@ pub(super) async fn reset_password(mut req: Request, env: &Env) -> ApiResult<Res
         ));
     }
     let db = env.d1("DB").map_err(db_err)?;
+    check_rate_limit(
+        &db,
+        &format!("reset-ip:{}", sha256_hex(client_ip(&req).as_bytes())),
+        20,
+        3_600_000,
+    )
+    .await?;
     let user_id = consume_email_token(&db, &body.token, "reset").await?;
     let Some(user_id) = user_id else {
         return Err(ApiError::bad_request("invalid or expired token"));
@@ -400,8 +410,8 @@ pub(super) async fn reset_password(mut req: Request, env: &Env) -> ApiResult<Res
     let password_hash = hash_password(&body.password).await?;
     db_run(
         &db,
-        "UPDATE users SET password_hash = ?1 WHERE id = ?2",
-        &[js(&password_hash), js(&user_id)],
+        "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
+        &[js(&password_hash), ji(now()), js(&user_id)],
     )
     .await?;
     // Revoke every session and disconnect realtime clients: a reset is
@@ -516,7 +526,17 @@ pub(super) async fn register(mut req: Request, env: &Env) -> ApiResult<Response>
     }
 
     if needs_verification {
-        send_verification_email(env, &db, &req, &user_id, &email).await?;
+        if let Err(e) = send_verification_email(env, &db, &req, &user_id, &email).await {
+            // Roll back the unverified account if the mail provider failed so
+            // the user is not stranded with 409 email_conflict on retry.
+            let _ = db_run(
+                &db,
+                "DELETE FROM users WHERE id = ?1 AND email_verified_at IS NULL",
+                &[js(&user_id)],
+            )
+            .await;
+            return Err(e);
+        }
         return Ok(json_response(
             &json!({ "status": "verification_required" }),
             201,

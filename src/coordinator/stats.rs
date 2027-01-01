@@ -160,6 +160,14 @@ pub(super) async fn flush_stats_to_d1(env: &Env, vault_id: &str, sql: &SqlStorag
     ])?
     .run()
     .await?;
+    // Clear settled quota reservations now reflected in vaults.used_bytes so
+    // burst uploads do not stay double-counted until the 5-minute TTL expires.
+    let settled_at = meta.last_synced_at.unwrap_or_else(now_ms);
+    let _ = db
+        .prepare("DELETE FROM quota_reservations WHERE vault_id = ?1 AND created_at <= ?2")
+        .bind(&[js(vault_id), ji(settled_at)])?
+        .run()
+        .await;
     Ok(())
 }
 

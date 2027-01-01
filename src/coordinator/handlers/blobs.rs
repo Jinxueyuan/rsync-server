@@ -47,7 +47,7 @@ impl SyncCoordinator {
         let sql = self.state.storage().sql();
         let existing = sql_one::<BlobRow>(
             &sql,
-            "SELECT hash, size_bytes, ref_count, orphaned_at, deleting_at, created_at FROM blobs WHERE hash = ?",
+            "SELECT hash, size_bytes, ref_count, orphaned_at, deleting_at, ever_referenced, created_at FROM blobs WHERE hash = ?",
             vec![sv_s(hash)],
         )
         ?;
@@ -77,8 +77,8 @@ impl SyncCoordinator {
         }
         sql_exec(
             &sql,
-            "INSERT INTO blobs (hash, size_bytes, ref_count, orphaned_at, created_at) \
-             VALUES (?, ?, 0, ?, ?)",
+            "INSERT INTO blobs (hash, size_bytes, ref_count, orphaned_at, ever_referenced, created_at) \
+             VALUES (?, ?, 0, ?, 0, ?)",
             vec![sv_s(hash), sv_i(body.size_bytes), sv_i(now), sv_i(now)],
         )?;
         mark_stats_dirty(&sql, now)?;
@@ -104,7 +104,7 @@ impl SyncCoordinator {
         let sql = self.state.storage().sql();
         let blob = sql_one::<BlobRow>(
             &sql,
-            "SELECT hash, size_bytes, ref_count, orphaned_at, deleting_at, created_at FROM blobs WHERE hash = ?",
+            "SELECT hash, size_bytes, ref_count, orphaned_at, deleting_at, ever_referenced, created_at FROM blobs WHERE hash = ?",
             vec![sv_s(hash)],
         )
         ?;
@@ -116,16 +116,18 @@ impl SyncCoordinator {
                 ))
             }
             // Leases are for referenced blobs, plus pending uploads still
-            // inside their orphan grace window. A purged blob whose grace
-            // has passed cannot be kept alive by re-leasing its hash from
-            // an old changelog snapshot.
-            Some(b)
-                if b.ref_count <= 0
-                    && b.orphaned_at
-                        .map(|t| t <= now - ORPHAN_GRACE_MS)
-                        .unwrap_or(true) =>
-            {
-                return Err(ApiError::not_found("ciphertext blob not found"))
+            // inside their grace window. A purged blob whose grace has
+            // passed cannot be kept alive by re-leasing its hash from an
+            // old changelog snapshot.
+            Some(b) if b.ref_count <= 0 => {
+                let grace = if b.ever_referenced == 0 {
+                    PENDING_UPLOAD_GRACE_MS
+                } else {
+                    ORPHAN_GRACE_MS
+                };
+                if b.orphaned_at.map(|t| t <= now - grace).unwrap_or(true) {
+                    return Err(ApiError::not_found("ciphertext blob not found"));
+                }
             }
             Some(_) => {}
         }

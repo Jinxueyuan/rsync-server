@@ -16,11 +16,24 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Admin endpoints exist only when the deployer configured ADMIN_TOKEN;
 /// without it they answer 404 like any unknown route so their existence
 /// is not advertised. With it, a wrong/missing bearer token is a 401.
-fn require_admin(req: &Request, env: &Env) -> ApiResult<()> {
+async fn require_admin(req: &Request, env: &Env) -> ApiResult<()> {
     let expected = env_str(env, "ADMIN_TOKEN", "");
     if expected.is_empty() {
         return Err(ApiError::not_found("route not found"));
     }
+    if expected.len() < ADMIN_TOKEN_MIN_LEN {
+        return Err(ApiError::internal(
+            "ADMIN_TOKEN is too short (set a random secret of at least 32 characters)",
+        ));
+    }
+    let db = env.d1("DB").map_err(db_err)?;
+    check_rate_limit(
+        &db,
+        &format!("admin-ip:{}", sha256_hex(client_ip(req).as_bytes())),
+        60,
+        600_000,
+    )
+    .await?;
     let provided = req
         .headers()
         .get("Authorization")
@@ -50,7 +63,7 @@ struct StatsRow {
 }
 
 pub(super) async fn admin_stats(req: Request, env: &Env) -> ApiResult<Response> {
-    require_admin(&req, env)?;
+    require_admin(&req, env).await?;
     let db = env.d1("DB").map_err(db_err)?;
     let row = db_first::<StatsRow>(
         &db,
@@ -108,7 +121,7 @@ const ADMIN_USER_SELECT: &str =
      FROM users u";
 
 pub(super) async fn admin_users(req: Request, env: &Env) -> ApiResult<Response> {
-    require_admin(&req, env)?;
+    require_admin(&req, env).await?;
     let db = env.d1("DB").map_err(db_err)?;
     let rows = db_all::<AdminUserRow>(
         &db,
@@ -133,7 +146,7 @@ pub(super) async fn admin_patch_user(
     env: &Env,
     user_id: &str,
 ) -> ApiResult<Response> {
-    require_admin(&req, env)?;
+    require_admin(&req, env).await?;
     let body: PatchAdminUserRequest = parse_body(&mut req).await?;
     if let Some(quota) = body.quota_bytes {
         if quota < 0 {
@@ -267,7 +280,7 @@ struct ExportSession {
 }
 
 pub(super) async fn admin_export(req: Request, env: &Env) -> ApiResult<Response> {
-    require_admin(&req, env)?;
+    require_admin(&req, env).await?;
     let db = env.d1("DB").map_err(db_err)?;
     let users = db_all::<ExportUser>(
         &db,

@@ -36,8 +36,17 @@ pub const MAX_DO_BODY_BYTES: usize = 64 * 1024;
 /// WebSocket clients must re-authenticate after this long.
 /// Same-device version coalescing window.
 pub const COALESCE_WINDOW_MS: i64 = 300_000;
-/// Grace period before an unreferenced blob is physically deleted.
+/// Grace period before a purged/coalesced orphan blob is physically deleted.
 pub const ORPHAN_GRACE_MS: i64 = 120_000;
+/// Longer grace period for newly uploaded blobs that have never been
+/// referenced yet, preventing livelock on slow multi-chunk uploads.
+pub const PENDING_UPLOAD_GRACE_MS: i64 = 1_800_000;
+/// Retention window for commit idempotency responses.
+pub const COMMIT_IDEMPOTENCY_TTL_MS: i64 = 600_000;
+/// Maximum access-token age (seconds) for destructive step-up operations.
+pub const STEP_UP_MAX_AGE_SECONDS: i64 = 600;
+/// Minimum length for ADMIN_TOKEN when configured.
+pub const ADMIN_TOKEN_MIN_LEN: usize = 32;
 /// Blobs deleted per GC alarm batch.
 pub const GC_BATCH_LIMIT: i64 = 100;
 /// A GC claim older than this is assumed abandoned (DO evicted mid-delete)

@@ -145,6 +145,8 @@ pub struct CommitMutation {
 #[derive(Debug, Deserialize)]
 pub struct CommitRequest {
     pub device_id: String,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
     pub mutations: Vec<CommitMutation>,
 }
 
@@ -169,13 +171,34 @@ pub struct ChangeItem {
     pub file_id: String,
     pub version_id: String,
     pub revision: i64,
+    pub encrypted_path: Option<String>,
+    pub path_hash: Option<String>,
+    pub encrypted_meta: Option<String>,
+    pub ciphertext_bytes: Option<i64>,
+    pub chunks: Option<Vec<String>>,
+    pub deleted_at: Option<i64>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SnapshotItem {
+    pub file_id: String,
+    pub version_id: String,
+    pub revision: i64,
     pub encrypted_path: String,
     pub path_hash: String,
     pub encrypted_meta: String,
     pub ciphertext_bytes: i64,
     pub chunks: Vec<String>,
-    pub deleted_at: Option<i64>,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SnapshotResponse {
+    pub snapshot_cursor: i64,
+    pub has_more: bool,
+    pub next_after_file_id: Option<String>,
+    pub files: Vec<SnapshotItem>,
 }
 
 #[derive(Debug, Serialize)]

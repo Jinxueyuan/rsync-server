@@ -236,18 +236,37 @@ CREATE TABLE blobs (
   size_bytes          INTEGER NOT NULL,
   ref_count           INTEGER NOT NULL,
   orphaned_at         INTEGER,            -- ref_count = 0 时的毫秒时间戳
+  deleting_at         INTEGER,            -- GC claim 锁时间戳
+  ever_referenced     INTEGER NOT NULL DEFAULT 1, -- 0=在途上传(30min宽限), 1=曾被引用(120s宽限)
   created_at          INTEGER NOT NULL
 );
 CREATE INDEX idx_blobs_orphaned ON blobs(orphaned_at) WHERE ref_count = 0;
 
--- 4. 增量同步游标日志
+-- 4. 增量同步游标日志（附带元数据快照，purge 后置 NULL）
 CREATE TABLE changelog (
   cursor              INTEGER PRIMARY KEY AUTOINCREMENT,
   file_id             TEXT NOT NULL,
   version_id          TEXT NOT NULL,
   op                  TEXT NOT NULL CHECK (op IN ('upsert', 'delete', 'restore')),
+  revision            INTEGER NOT NULL,
+  encrypted_path      TEXT,
+  path_hash           TEXT,
+  encrypted_meta      TEXT,
+  ciphertext_bytes    INTEGER,
+  chunks_json         TEXT,
+  deleted_at          INTEGER,
   created_at          INTEGER NOT NULL
 );
+CREATE INDEX idx_changelog_version ON changelog(version_id);
+CREATE INDEX idx_changelog_file ON changelog(file_id);
+
+-- 4b. Commit 幂等键缓存（10 分钟 TTL，键格式为 "<device_id>:<key>"）
+CREATE TABLE commit_idempotency (
+  idempotency_key     TEXT PRIMARY KEY,
+  response_json       TEXT NOT NULL,
+  created_at          INTEGER NOT NULL
+);
+CREATE INDEX idx_commit_idempotency_created ON commit_idempotency(created_at);
 
 -- 5. 下载租约表（固定 180 秒 TTL）
 CREATE TABLE download_leases (
@@ -272,7 +291,7 @@ CREATE TABLE vault_meta (
 
 ### 4.4 认证安全与 Workers Free 运行时约束落实
 
-- **账号密码哈希**：登录密码通过 `web-sys` 调用 Workers 原生 **Web Crypto API（`PBKDF2-SHA256`，100,000 次迭代，16 字节随机盐）** 计算与校验，将单次认证 CPU 耗时控制在 2 ms 以内，严格规避 Workers Free 10 ms CPU 超时（Error 1102）。
+- **账号密码哈希**：登录密码通过 `web-sys` 调用 Workers 原生 **Web Crypto API（`PBKDF2-SHA256`，600,000 次迭代，按 Workers WebCrypto 单次 100,000 次上限分 6 轮链式派生，16 字节随机盐）** 计算与校验，存量 100,000 次哈希在登录时透明升级。
 - **双端鉴权令牌**：
   - Access Token：HS256 JWT，有效期 **900 秒**。
   - Refresh Token：32 字节 CSPRNG 随机数，SHA-256 哈希后存 D1，有效期 **30 天**，每次刷新强制轮换并作废旧令牌。
@@ -308,7 +327,7 @@ CREATE TABLE vault_meta (
    - `file_history`：由 KMP 终端发起，按 `file_id` 与 `version_ids` 清理单个文件的指定历史版本。
 2. **安全保护红线**：
    - 除 `deleted_only` 模式外，所有清理 SQL 强制附加条件 `version_id != files.current_version_id`。
-   - `blobs.ref_count` 归零后记录 `orphaned_at = now`，必须满足 `now - orphaned_at >= 120000`（**120 秒宽限期**）且 `download_leases` 中无未过期租约，才允许执行 R2 物理删除。
+   - `blobs.ref_count` 归零后记录 `orphaned_at = now`：曾被引用的历史孤儿块（`ever_referenced = 1`）须满足 `now - orphaned_at >= 120000`（**120 秒宽限期**），从未被引用的在途上传块（`ever_referenced = 0`）须满足 `now - orphaned_at >= 1800000`（**30 分钟宽限期**），且 `download_leases` 中无未过期租约，才允许执行 R2 物理删除。
 3. **`dry_run: true` 空间预估**：统计待删版本数，以及移除这些版本后 `ref_count` 将归零的唯一密文块总字节数，返回精确可释放空间。
 4. **阶段一（HTTP 同步解引用）**：`dry_run: false` 时，DO 在单事务内删除命中 `file_versions`、扣减 `blobs.ref_count`、标记 `orphaned_at`、累加 `reclaiming_bytes`，并立即设置 `ctx.storage.set_alarm(now + 1000)`，返回 `202 Accepted`。
 5. **阶段二（DO `alarm()` 分批删 R2）**：每次 `alarm()` 唤醒取出最多 **100 个** 满足宽限期与无租约条件的孤儿块，调用 R2 **批量删除 `bucket.delete(keys)`**（消耗 1 次子请求），成功后删除对应 `blobs` 行并扣减 `used_bytes` 与 `reclaiming_bytes`。若仍有剩余孤儿块，固定在 **2 秒**后续设下一次 `alarm()`；全部清完后触发 D1 统计回写。

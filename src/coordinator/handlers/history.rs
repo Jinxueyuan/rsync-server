@@ -181,6 +181,9 @@ impl SyncCoordinator {
         check_session_device(&req, &body.device_id)?;
         match (&body.override_encrypted_path, &body.override_path_hash) {
             (Some(p), Some(h)) => {
+                if p.len() > MAX_ENCRYPTED_PATH_LEN {
+                    return Err(ApiError::bad_request("override_encrypted_path too large"));
+                }
                 validate_b64u_field(p, "override_encrypted_path")?;
                 if !is_sha256_hex(h) {
                     return Err(ApiError::bad_request(
@@ -216,8 +219,19 @@ impl SyncCoordinator {
         mut req: Request,
         vault_id: &str,
     ) -> ApiResult<Response> {
+        let platform = req
+            .headers()
+            .get("X-Session-Platform")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         let body: PurgeRequest = parse_json_body(&mut req).await?;
         validate_purge_request(&body)?;
+        if platform == "web" && body.mode == "file_history" {
+            return Err(ApiError::forbidden(
+                "web sessions cannot purge individual file history",
+            ));
+        }
         let now = now_ms();
         let storage = self.state.storage();
         let sql = storage.sql();
@@ -240,6 +254,7 @@ impl SyncCoordinator {
         if batches.is_empty() {
             batches.push(Vec::new());
         }
+        let allow_delete_current = body.mode == "deleted_only";
         let last = batches.len() - 1;
         for (i, batch) in batches.into_iter().enumerate() {
             let sql_tx = sql.clone();
@@ -249,7 +264,7 @@ impl SyncCoordinator {
                 Vec::new()
             };
             run_tx(&storage, "purge", move || {
-                purge_apply(&sql_tx, &batch, &ids, now)
+                purge_apply(&sql_tx, &batch, &ids, allow_delete_current, now)
                     .map_err(|e| ApiError::internal(e.to_string()))
             })?;
         }

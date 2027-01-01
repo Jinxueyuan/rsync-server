@@ -53,14 +53,21 @@ impl SyncCoordinator {
         struct LiveRow {
             revoked_at: Option<i64>,
             expires_at: i64,
+            platform: String,
+            session_user_id: String,
+            user_disabled_at: Option<i64>,
             vault_deleted_at: Option<i64>,
             vault_id: Option<String>,
+            vault_user_id: Option<String>,
         }
         let row = db
             .prepare(
                 "SELECT s.revoked_at AS revoked_at, s.expires_at AS expires_at, \
-                 v.deleted_at AS vault_deleted_at, v.id AS vault_id \
-                 FROM sessions s LEFT JOIN vaults v ON v.id = ?2 WHERE s.id = ?1",
+                 s.platform AS platform, s.user_id AS session_user_id, \
+                 u.disabled_at AS user_disabled_at, \
+                 v.deleted_at AS vault_deleted_at, v.id AS vault_id, v.user_id AS vault_user_id \
+                 FROM sessions s JOIN users u ON u.id = s.user_id \
+                 LEFT JOIN vaults v ON v.id = ?2 WHERE s.id = ?1",
             )
             .bind(&[js(&claims.sid), js(vault_id)])?
             .first::<LiveRow>(None)
@@ -69,8 +76,12 @@ impl SyncCoordinator {
             Some(r)
                 if r.revoked_at.is_none()
                     && r.expires_at > now_ms()
+                    && r.user_disabled_at.is_none()
+                    && r.platform != "web"
+                    && r.session_user_id == claims.sub
                     && r.vault_id.is_some()
-                    && r.vault_deleted_at.is_none() => {}
+                    && r.vault_deleted_at.is_none()
+                    && r.vault_user_id.as_deref() == Some(r.session_user_id.as_str()) => {}
             _ => return Err(ApiError::session_revoked("session revoked")),
         }
 
@@ -123,13 +134,48 @@ impl SyncCoordinator {
                 "mutations must contain between 1 and 50 items",
             ));
         }
+        let idempotency_key = match &body.idempotency_key {
+            Some(k) => {
+                let trimmed = k.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > 128
+                    || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+                {
+                    return Err(ApiError::bad_request("invalid idempotency_key"));
+                }
+                Some(format!("{}:{}", body.device_id, trimmed))
+            }
+            None => None,
+        };
         let now = now_ms();
         let storage = self.state.storage();
         let sql = storage.sql();
         let device_id = body.device_id.clone();
         let device_for_broadcast = device_id.clone();
         let sql_tx = sql.clone();
-        let (results, cursor) = run_tx(&storage, "commit", move || {
+        let idem_key_tx = idempotency_key.clone();
+        let (payload_val, cursor, replayed) = run_tx(&storage, "commit", move || {
+            if let Some(ref key) = idem_key_tx {
+                #[derive(Deserialize)]
+                struct IdemRow {
+                    response_json: String,
+                    created_at: i64,
+                }
+                if let Some(row) = sql_one::<IdemRow>(
+                    &sql_tx,
+                    "SELECT response_json, created_at FROM commit_idempotency WHERE idempotency_key = ?",
+                    vec![sv_s(key)],
+                )? {
+                    if now - row.created_at <= COMMIT_IDEMPOTENCY_TTL_MS {
+                        let cached: Value = serde_json::from_str(&row.response_json)?;
+                        let cached_cursor = cached
+                            .get("cursor")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        return Ok((cached, cached_cursor, true));
+                    }
+                }
+            }
             let mut results = Vec::new();
             let cursor_cell = Rc::new(Cell::new(0i64));
             commit_tx(
@@ -140,15 +186,27 @@ impl SyncCoordinator {
                 &mut results,
                 cursor_cell.clone(),
             )?;
-            Ok((results, cursor_cell.get()))
+            let cursor = cursor_cell.get();
+            let payload = CommitResponse { cursor, results };
+            let payload_val = serde_json::to_value(&payload)?;
+            if let Some(ref key) = idem_key_tx {
+                sql_exec(
+                    &sql_tx,
+                    "INSERT OR REPLACE INTO commit_idempotency (idempotency_key, response_json, created_at) \
+                     VALUES (?, ?, ?)",
+                    vec![sv_s(key), sv_s(&payload_val.to_string()), sv_i(now)],
+                )?;
+            }
+            Ok((payload_val, cursor, false))
         })?;
-        let due = schedule_stats_flush(&sql, now);
-        ensure_alarm_at(&self.state, due).await;
-        self.broadcast_cursor(cursor, Some(&device_for_broadcast))
-            .await;
+        if !replayed {
+            let due = schedule_stats_flush(&sql, now);
+            ensure_alarm_at(&self.state, due).await;
+            self.broadcast_cursor(cursor, Some(&device_for_broadcast))
+                .await;
+        }
         let _ = vault_id;
-        let payload = CommitResponse { cursor, results };
-        Ok(json_response(&serde_json::to_value(&payload)?, 200))
+        Ok(json_response(&payload_val, 200))
     }
 
     pub(in crate::coordinator) async fn handle_changes(
@@ -199,11 +257,11 @@ impl SyncCoordinator {
             file_id: String,
             version_id: String,
             revision: i64,
-            encrypted_path: String,
-            path_hash: String,
-            encrypted_meta: String,
-            ciphertext_bytes: i64,
-            chunks_json: String,
+            encrypted_path: Option<String>,
+            path_hash: Option<String>,
+            encrypted_meta: Option<String>,
+            ciphertext_bytes: Option<i64>,
+            chunks_json: Option<String>,
             deleted_at: Option<i64>,
             updated_at: i64,
         }
@@ -211,11 +269,11 @@ impl SyncCoordinator {
             &sql,
             "SELECT c.cursor AS cursor, c.op AS op, c.file_id AS file_id, c.version_id AS version_id, \
              COALESCE(c.revision, v.revision, 0) AS revision, \
-             COALESCE(c.encrypted_path, v.encrypted_path, '') AS encrypted_path, \
-             COALESCE(c.path_hash, v.path_hash, '') AS path_hash, \
-             COALESCE(c.encrypted_meta, v.encrypted_meta, '') AS encrypted_meta, \
-             COALESCE(c.ciphertext_bytes, v.ciphertext_bytes, 0) AS ciphertext_bytes, \
-             COALESCE(c.chunks_json, v.chunks_json, '[]') AS chunks_json, \
+             COALESCE(c.encrypted_path, v.encrypted_path) AS encrypted_path, \
+             COALESCE(c.path_hash, v.path_hash) AS path_hash, \
+             COALESCE(c.encrypted_meta, v.encrypted_meta) AS encrypted_meta, \
+             COALESCE(c.ciphertext_bytes, v.ciphertext_bytes) AS ciphertext_bytes, \
+             COALESCE(c.chunks_json, v.chunks_json) AS chunks_json, \
              CASE WHEN c.op = 'delete' OR v.is_deleted = 1 THEN c.created_at ELSE NULL END AS deleted_at, \
              c.created_at AS updated_at \
              FROM changelog c LEFT JOIN file_versions v ON v.version_id = c.version_id \
@@ -231,8 +289,9 @@ impl SyncCoordinator {
             if taken >= limit as usize {
                 break;
             }
-            let size =
-                (r.encrypted_path.len() + r.encrypted_meta.len() + r.chunks_json.len()) as i64;
+            let size = (r.encrypted_path.as_deref().map_or(0, str::len)
+                + r.encrypted_meta.as_deref().map_or(0, str::len)
+                + r.chunks_json.as_deref().map_or(0, str::len)) as i64;
             if taken > 0 && size > byte_budget {
                 break;
             }
@@ -253,7 +312,7 @@ impl SyncCoordinator {
                 path_hash: r.path_hash,
                 encrypted_meta: r.encrypted_meta,
                 ciphertext_bytes: r.ciphertext_bytes,
-                chunks: parse_chunks(&r.chunks_json),
+                chunks: r.chunks_json.as_deref().map(parse_chunks),
                 deleted_at: r.deleted_at,
                 updated_at: r.updated_at,
             })
@@ -264,6 +323,118 @@ impl SyncCoordinator {
             changes,
         };
         let _ = vault_id;
+        Ok(json_response(&serde_json::to_value(&payload)?, 200))
+    }
+
+    /// Paginated snapshot of all active (non-deleted) files for initial sync
+    /// on new devices and full resync after 410 cursor_expired. Reading from
+    /// `files` avoids missing older files whose changelog entries aged out
+    /// of the 180-day retention window.
+    pub(in crate::coordinator) async fn handle_snapshot(
+        &self,
+        req: &Request,
+    ) -> ApiResult<Response> {
+        let params = parse_query(req);
+        let after_file_id = match params.get("after_file_id") {
+            Some(v) if !v.is_empty() => {
+                if !validate_id(v, "fil") {
+                    return Err(ApiError::bad_request("invalid after_file_id"));
+                }
+                Some(v.clone())
+            }
+            _ => None,
+        };
+        let limit = match params.get("limit") {
+            Some(v) => v
+                .parse::<i64>()
+                .map_err(|_| ApiError::bad_request("limit must be an integer"))?,
+            None => 100,
+        };
+        if !(1..=200).contains(&limit) {
+            return Err(ApiError::bad_request("limit must be between 1 and 200"));
+        }
+        let sql = self.state.storage().sql();
+        let snapshot_cursor = latest_cursor(&sql);
+        #[derive(Deserialize)]
+        struct SnapshotRow {
+            file_id: String,
+            version_id: String,
+            revision: i64,
+            encrypted_path: String,
+            path_hash: String,
+            encrypted_meta: String,
+            ciphertext_bytes: i64,
+            chunks_json: String,
+            updated_at: i64,
+        }
+        let rows = if let Some(after) = after_file_id {
+            sql_query::<SnapshotRow>(
+                &sql,
+                "SELECT f.file_id AS file_id, f.current_version_id AS version_id, \
+                 f.revision AS revision, f.encrypted_path AS encrypted_path, \
+                 f.path_hash AS path_hash, f.encrypted_meta AS encrypted_meta, \
+                 f.ciphertext_bytes AS ciphertext_bytes, \
+                 COALESCE(v.chunks_json, '[]') AS chunks_json, f.updated_at AS updated_at \
+                 FROM files f LEFT JOIN file_versions v ON v.version_id = f.current_version_id \
+                 WHERE f.deleted_at IS NULL AND f.file_id > ? \
+                 ORDER BY f.file_id ASC LIMIT ?",
+                vec![sv_s(&after), sv_i(limit + 1)],
+            )?
+        } else {
+            sql_query::<SnapshotRow>(
+                &sql,
+                "SELECT f.file_id AS file_id, f.current_version_id AS version_id, \
+                 f.revision AS revision, f.encrypted_path AS encrypted_path, \
+                 f.path_hash AS path_hash, f.encrypted_meta AS encrypted_meta, \
+                 f.ciphertext_bytes AS ciphertext_bytes, \
+                 COALESCE(v.chunks_json, '[]') AS chunks_json, f.updated_at AS updated_at \
+                 FROM files f LEFT JOIN file_versions v ON v.version_id = f.current_version_id \
+                 WHERE f.deleted_at IS NULL \
+                 ORDER BY f.file_id ASC LIMIT ?",
+                vec![sv_i(limit + 1)],
+            )?
+        };
+        let mut byte_budget: i64 = 4 * 1024 * 1024;
+        let mut taken = 0usize;
+        for r in &rows {
+            if taken >= limit as usize {
+                break;
+            }
+            let size =
+                (r.encrypted_path.len() + r.encrypted_meta.len() + r.chunks_json.len()) as i64;
+            if taken > 0 && size > byte_budget {
+                break;
+            }
+            byte_budget -= size;
+            taken += 1;
+        }
+        let has_more = rows.len() > taken;
+        let files: Vec<SnapshotItem> = rows
+            .into_iter()
+            .take(taken)
+            .map(|r| SnapshotItem {
+                file_id: r.file_id,
+                version_id: r.version_id,
+                revision: r.revision,
+                encrypted_path: r.encrypted_path,
+                path_hash: r.path_hash,
+                encrypted_meta: r.encrypted_meta,
+                ciphertext_bytes: r.ciphertext_bytes,
+                chunks: parse_chunks(&r.chunks_json),
+                updated_at: r.updated_at,
+            })
+            .collect();
+        let next_after_file_id = if has_more {
+            files.last().map(|f| f.file_id.clone())
+        } else {
+            None
+        };
+        let payload = SnapshotResponse {
+            snapshot_cursor,
+            has_more,
+            next_after_file_id,
+            files,
+        };
         Ok(json_response(&serde_json::to_value(&payload)?, 200))
     }
 }

@@ -116,6 +116,7 @@ impl ApiError {
         let headers = resp.headers_mut();
         let _ = headers.set("Content-Type", "application/json; charset=utf-8");
         let _ = headers.set("X-Content-Type-Options", "nosniff");
+        let _ = headers.set("Cache-Control", "no-store");
         if self.status == 429 {
             let retry = self
                 .details
@@ -157,6 +158,7 @@ pub fn json_response(value: &Value, status: u16) -> Response {
         .headers_mut()
         .set("Content-Type", "application/json; charset=utf-8");
     let _ = resp.headers_mut().set("X-Content-Type-Options", "nosniff");
+    let _ = resp.headers_mut().set("Cache-Control", "no-store");
     resp
 }
 

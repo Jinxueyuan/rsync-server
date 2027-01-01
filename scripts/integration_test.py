@@ -328,7 +328,7 @@ def main():
     expect(status == 200 and len(tombstones) == 1 and tombstones[0]["revision"] == 2
            and tombstones[0]["deleted_at"] is not None,
            "delete tombstone survives deleted_only purge in changes feed")
-    expect(tombstones[0]["encrypted_path"] == "" and tombstones[0]["chunks"] == [],
+    expect(tombstones[0]["encrypted_path"] is None and tombstones[0]["chunks"] is None,
            "purge scrubs changelog snapshot contents")
 
     # Regression: a client-supplied X-Session-Device-Id header must not

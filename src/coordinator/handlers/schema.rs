@@ -34,6 +34,7 @@ impl SyncCoordinator {
                 ref_count INTEGER NOT NULL,\
                 orphaned_at INTEGER,\
                 deleting_at INTEGER,\
+                ever_referenced INTEGER NOT NULL DEFAULT 1,\
                 created_at INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS idx_blobs_orphaned ON blobs(orphaned_at) WHERE ref_count = 0",
             "CREATE TABLE IF NOT EXISTS changelog (\
@@ -66,6 +67,13 @@ impl SyncCoordinator {
                 stats_dirty INTEGER NOT NULL DEFAULT 0,\
                 last_synced_at INTEGER)",
             "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS commit_idempotency (\
+                idempotency_key TEXT PRIMARY KEY,\
+                response_json TEXT NOT NULL,\
+                created_at INTEGER NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS idx_commit_idempotency_created ON commit_idempotency(created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_changelog_version ON changelog(version_id)",
+            "CREATE INDEX IF NOT EXISTS idx_changelog_file ON changelog(file_id)",
         ];
         for stmt in statements {
             sql_exec(sql, stmt, vec![])?;
@@ -79,7 +87,13 @@ impl SyncCoordinator {
             name: String,
         }
         for (table, columns) in [
-            ("blobs", vec![("deleting_at", "INTEGER")]),
+            (
+                "blobs",
+                vec![
+                    ("deleting_at", "INTEGER"),
+                    ("ever_referenced", "INTEGER NOT NULL DEFAULT 1"),
+                ],
+            ),
             (
                 "changelog",
                 vec![

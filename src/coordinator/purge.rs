@@ -48,7 +48,7 @@ impl SyncCoordinator {
         }
         let sql_tx = sql.clone();
         let selected_tx = selected.clone();
-        storage.transaction_sync(move || purge_apply(&sql_tx, &selected_tx, &[], now))?;
+        storage.transaction_sync(move || purge_apply(&sql_tx, &selected_tx, &[], false, now))?;
         Ok(true)
     }
 }
@@ -127,63 +127,44 @@ pub(super) fn select_purge_versions(
             Ok((rows, vec![]))
         }
         "keep_latest" => {
-            let keep = body.keep_count.unwrap_or(0).max(0) as usize;
-            #[derive(Deserialize)]
-            struct FileRefDeleted {
-                file_id: String,
-                current_version_id: String,
-                deleted_at: Option<i64>,
-            }
-            let files = sql_query::<FileRefDeleted>(
+            let keep = body.keep_count.unwrap_or(0).max(0);
+            // Single window-function query instead of N+1 per-file lookups.
+            let selected = sql_query::<VersionRow>(
                 sql,
-                "SELECT file_id, current_version_id, deleted_at FROM files",
-                vec![],
+                &format!(
+                    "SELECT {VERSION_COLUMNS} FROM (\
+                       SELECT v.*, ROW_NUMBER() OVER (PARTITION BY v.file_id ORDER BY v.revision DESC) AS rn \
+                       FROM file_versions v JOIN files f ON f.file_id = v.file_id \
+                       WHERE v.version_id != f.current_version_id AND NOT (f.deleted_at IS NOT NULL AND v.is_deleted = 0 AND v.revision = \
+                           (SELECT MAX(revision) FROM file_versions WHERE file_id = v.file_id AND is_deleted = 0))) \
+                     WHERE rn > ?"
+                ),
+                vec![sv_i(keep)],
             )?;
-            let mut selected = Vec::new();
-            for f in files {
-                let versions = sql_query::<VersionRow>(
-                    sql,
-                    &format!("SELECT {VERSION_COLUMNS} FROM file_versions WHERE file_id = ? ORDER BY revision DESC"),
-                    vec![sv_s(&f.file_id)],
-                )?;
-                let mut history: Vec<VersionRow> = versions
-                    .into_iter()
-                    .filter(|v| v.version_id != f.current_version_id)
-                    .collect();
-                if f.deleted_at.is_some() {
-                    // Keep the last content version so the recycle-bin
-                    // entry stays restorable.
-                    if let Some(pos) = history.iter().position(|v| v.is_deleted == 0) {
-                        history.remove(pos);
-                    }
-                }
-                for v in history.into_iter().skip(keep) {
-                    selected.push(v);
-                }
-            }
             Ok((selected, vec![]))
         }
         "deleted_only" => {
             #[derive(Deserialize)]
-            struct FileRef {
+            struct DeletedFileRef {
                 file_id: String,
             }
-            let files = sql_query::<FileRef>(
+            let deleted_ids: Vec<String> = sql_query::<DeletedFileRef>(
                 sql,
                 "SELECT file_id FROM files WHERE deleted_at IS NOT NULL",
                 vec![],
+            )?
+            .into_iter()
+            .map(|r| r.file_id)
+            .collect();
+            let selected = sql_query::<VersionRow>(
+                sql,
+                "SELECT v.version_id, v.revision, v.encrypted_path, v.path_hash, \
+                 v.encrypted_meta, v.ciphertext_bytes, v.chunks_json, v.device_id, \
+                 v.is_deleted, v.created_at \
+                 FROM file_versions v JOIN files f ON f.file_id = v.file_id \
+                 WHERE f.deleted_at IS NOT NULL",
+                vec![],
             )?;
-            let mut selected = Vec::new();
-            let mut deleted_ids = Vec::new();
-            for f in files {
-                let versions = sql_query::<VersionRow>(
-                    sql,
-                    &format!("SELECT {VERSION_COLUMNS} FROM file_versions WHERE file_id = ?"),
-                    vec![sv_s(&f.file_id)],
-                )?;
-                selected.extend(versions);
-                deleted_ids.push(f.file_id);
-            }
             Ok((selected, deleted_ids))
         }
         "file_history" => {
@@ -240,7 +221,7 @@ pub(super) fn compute_reclaimable(sql: &SqlStorage, versions: &[VersionRow]) -> 
         let rows = sql_query::<BlobRow>(
             sql,
             &format!(
-                "SELECT hash, size_bytes, ref_count, orphaned_at, deleting_at, created_at \
+                "SELECT hash, size_bytes, ref_count, orphaned_at, deleting_at, created_at, ever_referenced \
                  FROM blobs WHERE hash IN ({placeholders})"
             ),
             batch.iter().map(|h| sv_s(h)).collect(),
@@ -259,16 +240,26 @@ pub(super) fn purge_apply(
     sql: &SqlStorage,
     versions: &[VersionRow],
     deleted_file_ids: &[String],
+    allow_delete_current: bool,
     now: i64,
 ) -> Result<()> {
     for v in versions {
+        // Delete the version row first with an atomic guard against deleting
+        // an active file's current_version_id (unless deleted_only mode).
+        // Only release chunk ref_counts and scrub changelog if the row was
+        // actually deleted.
+        let delete_sql = if allow_delete_current {
+            "DELETE FROM file_versions WHERE version_id = ?"
+        } else {
+            "DELETE FROM file_versions WHERE version_id = ? \
+             AND NOT EXISTS (SELECT 1 FROM files WHERE current_version_id = file_versions.version_id)"
+        };
+        let deleted = sql_exec(sql, delete_sql, vec![sv_s(&v.version_id)])?;
+        if deleted.rows_written() == 0 {
+            continue;
+        }
         let chunks = parse_chunks(&v.chunks_json);
         release_chunks(sql, &chunks, now)?;
-        sql_exec(
-            sql,
-            "DELETE FROM file_versions WHERE version_id = ?",
-            vec![sv_s(&v.version_id)],
-        )?;
         // Scrub the changelog snapshot too: purge must not leave the
         // encrypted path/meta/chunk hashes recoverable via /changes.
         // file_id/op/revision stay so late clients still apply the change.

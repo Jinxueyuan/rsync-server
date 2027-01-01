@@ -359,7 +359,7 @@ pub async fn authenticate(req: &Request, env: &Env) -> ApiResult<AuthContext> {
         .prepare(
             "SELECT s.id AS session_id, s.user_id AS user_id, s.device_id AS device_id, \
              s.platform AS platform, s.revoked_at AS revoked_at, s.expires_at AS expires_at, \
-             u.quota_bytes AS quota_bytes \
+             u.quota_bytes AS quota_bytes, u.disabled_at AS user_disabled_at \
              FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?1",
         )
         .bind(&[JsValue::from_str(&claims.sid)])?
@@ -371,6 +371,13 @@ pub async fn authenticate(req: &Request, env: &Env) -> ApiResult<AuthContext> {
     };
     if row.revoked_at.is_some() || row.expires_at <= now_ms() || row.user_id != claims.sub {
         return Err(ApiError::session_revoked("session revoked"));
+    }
+    if row.user_disabled_at.is_some() {
+        return Err(ApiError::new(
+            403,
+            "account_disabled",
+            "account is disabled",
+        ));
     }
     Ok(AuthContext {
         user_id: row.user_id,
@@ -391,6 +398,7 @@ struct SessionAuthRow {
     revoked_at: Option<i64>,
     expires_at: i64,
     quota_bytes: i64,
+    user_disabled_at: Option<i64>,
 }
 
 pub async fn verify_turnstile(env: &Env, req: &Request, token: &str) -> ApiResult<()> {
@@ -449,7 +457,7 @@ pub async fn verify_turnstile(env: &Env, req: &Request, token: &str) -> ApiResul
             .ok()
             .and_then(|u| u.host_str().map(|host| host == h))
             .unwrap_or(false),
-        None => true,
+        None => false,
     };
     if body.get("success").and_then(|v| v.as_bool()) == Some(true) && hostname_ok {
         Ok(())

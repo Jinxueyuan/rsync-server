@@ -42,24 +42,9 @@ pub(super) async fn upload_blob(
     if !is_sha256_hex(hash) {
         return Err(ApiError::bad_request("invalid ciphertextSha256"));
     }
-    if let Ok(Some(cl)) = req.headers().get("Content-Length") {
-        if let Ok(n) = cl.trim().parse::<usize>() {
-            if n > MAX_CHUNK_BYTES {
-                return Err(ApiError::bad_request(
-                    "ciphertext chunk exceeds maximum size",
-                ));
-            }
-        }
-    }
-    let bytes = req
-        .bytes()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("failed to read body: {e}")))?;
-    if bytes.len() > MAX_CHUNK_BYTES {
-        return Err(ApiError::bad_request(
-            "ciphertext chunk exceeds maximum size",
-        ));
-    }
+    // Stream-read with a hard byte cap so chunked bodies without
+    // Content-Length cannot OOM the Worker isolate.
+    let bytes = read_body_limited(&mut req, MAX_CHUNK_BYTES).await?;
     // The URL hash is the content address: never store bytes that do not
     // hash to it, and never let an existing (possibly poisoned) object
     // short-circuit a correct upload.

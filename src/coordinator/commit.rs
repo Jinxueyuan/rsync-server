@@ -102,7 +102,7 @@ pub(super) fn acquire_chunks(sql: &SqlStorage, chunks: &[String]) -> Result<()> 
             sql_exec(
                 sql,
                 &format!(
-                    "UPDATE blobs SET ref_count = ref_count + ?, orphaned_at = NULL \
+                    "UPDATE blobs SET ref_count = ref_count + ?, orphaned_at = NULL, ever_referenced = 1 \
                      WHERE deleting_at IS NULL AND hash IN ({placeholders})"
                 ),
                 binds,

@@ -257,15 +257,14 @@ async fn dispatch(req: Request, env: &Env) -> ApiResult<Response> {
         }
         (Method::Get, ["vaults", vault_id, "ws"]) => {
             validate_vault_id(vault_id)?;
-            forward_to_do(req, env, vault_id, None).await
+            forward_to_do(req, env, vault_id, None, None).await
         }
         (m, [prefix, vault_id, tail @ ..]) if *prefix == "vaults" && !tail.is_empty() => {
             validate_vault_id(vault_id)?;
             let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
-            auth.require_native()?;
             let allowed = match (&m, tail) {
                 (Method::Post, [a]) => *a == "commits",
-                (Method::Get, [a]) => *a == "changes" || *a == "deleted",
+                (Method::Get, [a]) => *a == "changes" || *a == "deleted" || *a == "snapshot",
                 (Method::Get, [a, _, c]) => *a == "files" && *c == "versions",
                 (Method::Post, [a, _, c]) => *a == "files" && *c == "restore",
                 (Method::Post, [a, b]) => *a == "history" && *b == "purge",
@@ -275,17 +274,32 @@ async fn dispatch(req: Request, env: &Env) -> ApiResult<Response> {
             if !allowed {
                 return Err(ApiError::not_found("route not found"));
             }
+            // Web dashboard sessions may inspect purge status and run
+            // vault-wide history purges (not per-file history, enforced in
+            // the DO). All other sync data-plane routes remain native-only.
+            let web_allowed = (m == Method::Post && tail == ["history", "purge"])
+                || (m == Method::Get && tail == ["history", "purge-status"]);
+            if !web_allowed {
+                auth.require_native()?;
+            }
             // Irreversible history purge requires a freshly issued access
             // token (step-up): a long-lived stolen token alone is not
             // enough. Clients refresh and retry on step_up_required.
-            if tail == ["history", "purge"] && now() / 1000 - auth.iat > 600 {
+            if tail == ["history", "purge"] && now() / 1000 - auth.iat > STEP_UP_MAX_AGE_SECONDS {
                 return Err(ApiError::new(
                     403,
                     "step_up_required",
                     "history purge requires a recently issued access token; refresh and retry",
                 ));
             }
-            forward_to_do(req, env, vault_id, Some(&auth.device_id)).await
+            forward_to_do(
+                req,
+                env,
+                vault_id,
+                Some(&auth.device_id),
+                Some(&auth.platform),
+            )
+            .await
         }
         _ => Err(ApiError::not_found("route not found")),
     }

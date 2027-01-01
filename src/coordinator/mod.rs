@@ -181,6 +181,9 @@ struct BlobRow {
     deleting_at: Option<i64>,
     #[allow(dead_code)]
     created_at: i64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    ever_referenced: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -297,27 +300,36 @@ impl DurableObject for SyncCoordinator {
             }
         }
 
-        // 2. Delete expired download leases.
+        // 2. Delete expired download leases and commit idempotency entries.
         let _ = sql_exec(
             &sql,
             "DELETE FROM download_leases WHERE expires_at <= ?",
             vec![sv_i(now)],
         );
+        let _ = sql_exec(
+            &sql,
+            "DELETE FROM commit_idempotency WHERE created_at <= ?",
+            vec![sv_i(now - COMMIT_IDEMPOTENCY_TTL_MS)],
+        );
 
         // 3. Physical GC of orphan blobs whose grace period and leases are
-        // satisfied. Claim first (synchronously, before any await): while a
-        // blob is claimed, register/missing/lease/commit treat it as gone,
-        // so a concurrent commit cannot acquire a blob whose R2 object is
-        // about to be deleted. Stale claims (DO evicted mid-delete) can be
-        // re-claimed.
+        // satisfied. Blobs registered during an upload but never committed
+        // (ever_referenced = 0) use PENDING_UPLOAD_GRACE_MS so slow multi-chunk
+        // uploads are not reaped prematurely; historical orphans use ORPHAN_GRACE_MS.
+        // Claim first (synchronously, before any await): while a blob is claimed,
+        // register/missing/lease/commit treat it as gone, so a concurrent commit
+        // cannot acquire a blob whose R2 object is about to be deleted. Stale
+        // claims (DO evicted mid-delete) can be re-claimed.
         let eligible = sql_query::<BlobRow>(
             &sql,
-            "SELECT hash, size_bytes, ref_count, orphaned_at, deleting_at, created_at FROM blobs \
-             WHERE ref_count = 0 AND orphaned_at IS NOT NULL AND orphaned_at <= ? \
+            "SELECT hash, size_bytes, ref_count, orphaned_at, deleting_at, created_at, ever_referenced FROM blobs \
+             WHERE ref_count = 0 AND orphaned_at IS NOT NULL \
+             AND ((ever_referenced = 0 AND orphaned_at <= ?) OR (ever_referenced != 0 AND orphaned_at <= ?)) \
              AND (deleting_at IS NULL OR deleting_at <= ?) \
              AND NOT EXISTS (SELECT 1 FROM download_leases l WHERE l.hash = blobs.hash AND l.expires_at > ?) \
              LIMIT ?",
             vec![
+                sv_i(now - PENDING_UPLOAD_GRACE_MS),
                 sv_i(now - ORPHAN_GRACE_MS),
                 sv_i(now - GC_CLAIM_STALE_MS),
                 sv_i(now),
@@ -390,14 +402,14 @@ impl DurableObject for SyncCoordinator {
             let retry = now + 1000;
             next = Some(next.map(|t| t.min(retry)).unwrap_or(retry));
         } else {
-            let earliest_orphan = scalar_i64(
+            let earliest_eligible = scalar_i64(
                 &sql,
-                "SELECT COALESCE(MIN(orphaned_at), 0) AS v FROM blobs \
+                "SELECT COALESCE(MIN(orphaned_at + CASE WHEN ever_referenced = 0 THEN ? ELSE ? END), 0) AS v FROM blobs \
                  WHERE ref_count = 0 AND orphaned_at IS NOT NULL AND deleting_at IS NULL",
-                vec![],
+                vec![sv_i(PENDING_UPLOAD_GRACE_MS), sv_i(ORPHAN_GRACE_MS)],
             )?;
-            if earliest_orphan > 0 {
-                let mut wake = earliest_orphan + ORPHAN_GRACE_MS;
+            if earliest_eligible > 0 {
+                let mut wake = earliest_eligible;
                 if wake <= now {
                     // Eligible by age but blocked, presumably by a lease.
                     let lease_expiry = scalar_i64(
@@ -484,15 +496,15 @@ impl DurableObject for SyncCoordinator {
             let wake = if due > now { due } else { now + 1000 };
             next = Some(next.map(|t| t.min(wake)).unwrap_or(wake));
         }
-        let earliest_orphan = scalar_i64(
+        let earliest_eligible = scalar_i64(
             &sql,
-            "SELECT COALESCE(MIN(orphaned_at), 0) AS v FROM blobs \
+            "SELECT COALESCE(MIN(orphaned_at + CASE WHEN ever_referenced = 0 THEN ? ELSE ? END), 0) AS v FROM blobs \
              WHERE ref_count = 0 AND orphaned_at IS NOT NULL AND deleting_at IS NULL",
-            vec![],
+            vec![sv_i(PENDING_UPLOAD_GRACE_MS), sv_i(ORPHAN_GRACE_MS)],
         )
         .unwrap_or(0);
-        if earliest_orphan > 0 {
-            let wake = (earliest_orphan + ORPHAN_GRACE_MS).max(now + 1000);
+        if earliest_eligible > 0 {
+            let wake = earliest_eligible.max(now + 1000);
             next = Some(next.map(|t| t.min(wake)).unwrap_or(wake));
         }
 
@@ -583,25 +595,37 @@ impl DurableObject for SyncCoordinator {
                         && (hello_state.session_id.is_empty() || c.sid == hello_state.session_id)
                         && (hello_state.device_id.is_empty() || c.dev == hello_state.device_id)
                 });
-                let mut session_ok = verified.is_some();
-                if let Some(c) = &verified {
-                    if let Ok(db) = self.env.d1("DB") {
-                        #[derive(Deserialize)]
-                        struct LiveRow {
-                            revoked_at: Option<i64>,
-                            expires_at: i64,
+                let tombstoned =
+                    kv_get(&sql, "vault_deleted").ok().flatten().as_deref() == Some("1");
+                let mut session_ok = verified.is_some() && !tombstoned;
+                if session_ok {
+                    if let Some(c) = &verified {
+                        if let Ok(db) = self.env.d1("DB") {
+                            #[derive(Deserialize)]
+                            struct LiveRow {
+                                revoked_at: Option<i64>,
+                                expires_at: i64,
+                                user_disabled_at: Option<i64>,
+                            }
+                            match db
+                                .prepare(
+                                    "SELECT s.revoked_at, s.expires_at, u.disabled_at AS user_disabled_at \
+                                     FROM sessions s JOIN users u ON u.id = s.user_id \
+                                     WHERE s.id = ?1",
+                                )
+                                .bind(&[js(&c.sid)])?
+                                .first::<LiveRow>(None)
+                                .await
+                            {
+                                Ok(Some(r))
+                                    if r.revoked_at.is_none()
+                                        && r.user_disabled_at.is_none()
+                                        && r.expires_at > now_ms() => {}
+                                _ => session_ok = false,
+                            }
+                        } else {
+                            session_ok = false;
                         }
-                        match db
-                            .prepare("SELECT revoked_at, expires_at FROM sessions WHERE id = ?1")
-                            .bind(&[js(&c.sid)])?
-                            .first::<LiveRow>(None)
-                            .await
-                        {
-                            Ok(Some(r)) if r.revoked_at.is_none() && r.expires_at > now_ms() => {}
-                            _ => session_ok = false,
-                        }
-                    } else {
-                        session_ok = false;
                     }
                 }
                 if session_ok {
@@ -621,10 +645,12 @@ impl DurableObject for SyncCoordinator {
                 }
             }
             other => {
-                let msg = format!(
-                    "{{\"type\":\"session_error\",\"code\":\"bad_request\",\"message\":\"unknown message type: {}\"}}",
-                    other.replace('"', "")
-                );
+                let msg = json!({
+                    "type": "session_error",
+                    "code": "bad_request",
+                    "message": format!("unknown message type: {}", other),
+                })
+                .to_string();
                 let _ = ws.send_with_str(msg);
             }
         }
@@ -729,6 +755,7 @@ impl SyncCoordinator {
                 let vault_clone = vault_id.clone();
                 self.handle_changes(&req, &vault_clone).await
             }
+            (Method::Get, ["snapshot"]) => self.handle_snapshot(&req).await,
             (Method::Get, ["files", file_id, "versions"]) => {
                 let f = file_id.to_string();
                 self.handle_versions(&req, &f).await

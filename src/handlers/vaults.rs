@@ -87,6 +87,7 @@ pub(super) async fn authenticate_vault(
         revoked_at: Option<i64>,
         session_expires_at: i64,
         quota_bytes: i64,
+        user_disabled_at: Option<i64>,
         v_id: Option<String>,
         v_user_id: Option<String>,
         v_name: Option<String>,
@@ -116,6 +117,7 @@ pub(super) async fn authenticate_vault(
         "SELECT s.id AS session_id, s.user_id AS user_id, s.device_id AS device_id, \
              s.platform AS platform, s.revoked_at AS revoked_at, \
              s.expires_at AS session_expires_at, u.quota_bytes AS quota_bytes, \
+             u.disabled_at AS user_disabled_at, \
              v.id AS v_id, v.user_id AS v_user_id, v.name AS v_name, \
              v.kdf_algorithm AS v_kdf_algorithm, v.kdf_salt AS v_kdf_salt, \
              v.kdf_params_json AS v_kdf_params_json, \
@@ -140,6 +142,13 @@ pub(super) async fn authenticate_vault(
     };
     if row.revoked_at.is_some() || row.session_expires_at <= now() || row.user_id != claims.sub {
         return Err(ApiError::session_revoked("session revoked"));
+    }
+    if row.user_disabled_at.is_some() {
+        return Err(ApiError::new(
+            403,
+            "account_disabled",
+            "account is disabled",
+        ));
     }
     if row.v_id.is_none() || row.v_deleted_at.is_some() {
         return Err(ApiError::not_found("vault not found"));
@@ -640,10 +649,11 @@ pub(super) async fn forward_to_do(
     env: &Env,
     vault_id: &str,
     session_device: Option<&str>,
+    session_platform: Option<&str>,
 ) -> ApiResult<Response> {
-    if let Some(device) = session_device {
+    if session_device.is_some() || session_platform.is_some() {
         // Inbound request headers are immutable; clone_mut() rebuilds the
-        // request with mutable headers. Strip any client-supplied stamp and
+        // request with mutable headers. Strip any client-supplied stamps and
         // set ours from the authenticated session. Fail closed: never
         // forward an unstamped request the DO would have to trust.
         let mut stamped = req
@@ -656,8 +666,18 @@ pub(super) async fn forward_to_do(
             .delete("X-Session-Device-Id")
             .map_err(|e| ApiError::internal(format!("strip device header: {e}")))?;
         headers
-            .set("X-Session-Device-Id", device)
-            .map_err(|e| ApiError::internal(format!("stamp device header: {e}")))?;
+            .delete("X-Session-Platform")
+            .map_err(|e| ApiError::internal(format!("strip platform header: {e}")))?;
+        if let Some(device) = session_device {
+            headers
+                .set("X-Session-Device-Id", device)
+                .map_err(|e| ApiError::internal(format!("stamp device header: {e}")))?;
+        }
+        if let Some(platform) = session_platform {
+            headers
+                .set("X-Session-Platform", platform)
+                .map_err(|e| ApiError::internal(format!("stamp platform header: {e}")))?;
+        }
         req = stamped;
     }
     let stub = do_stub(env, vault_id).await?;
@@ -691,17 +711,18 @@ pub(super) async fn do_internal_json(
 }
 
 pub(super) async fn delete_vault(req: Request, env: &Env, vault_id: &str) -> ApiResult<Response> {
-    let (_auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
-    let db = env.d1("DB").map_err(db_err)?;
-    db_run(
-        &db,
-        "UPDATE vaults SET deleted_at = ?1 WHERE id = ?2",
-        &[ji(now()), js(vault_id)],
-    )
-    .await?;
-    // Notify the coordinator to tombstone the vault, close websockets and
-    // run batched cleanup. Retry inline: if this never lands, in-flight
-    // requests could resurrect deleted data in the DO.
+    let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
+    // Deleting an entire vault is irreversible: require a recently issued
+    // access token (step-up), matching history/purge.
+    if now() / 1000 - auth.iat > STEP_UP_MAX_AGE_SECONDS {
+        return Err(ApiError::new(
+            403,
+            "step_up_required",
+            "deleting a vault requires a recently issued access token; refresh and retry",
+        ));
+    }
+    // Tombstone the coordinator first so a transient DO failure never leaves
+    // D1 marked deleted while R2 blobs and used_bytes remain stranded forever.
     let mut notified = false;
     for _ in 0..3 {
         match do_internal_json(env, vault_id, Method::Post, "/_internal/vault-delete", None).await {
@@ -717,7 +738,23 @@ pub(super) async fn delete_vault(req: Request, env: &Env, vault_id: &str) -> Api
             "vault_delete_notify_failed",
             json!({ "vault_id": vault_id }),
         );
+        return Err(ApiError::internal(
+            "failed to tombstone vault coordinator; retry deletion",
+        ));
     }
+    let db = env.d1("DB").map_err(db_err)?;
+    db_run(
+        &db,
+        "UPDATE vaults SET deleted_at = ?1 WHERE id = ?2",
+        &[ji(now()), js(vault_id)],
+    )
+    .await?;
+    let _ = db_run(
+        &db,
+        "DELETE FROM quota_reservations WHERE vault_id = ?1",
+        &[js(vault_id)],
+    )
+    .await;
     Ok(json_response(&json!({ "status": "deleting" }), 202))
 }
 

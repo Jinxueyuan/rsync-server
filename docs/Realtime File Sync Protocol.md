@@ -58,7 +58,7 @@
      "chunk_plain_hashes": ["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"]
    }
    ```
-   `chunk_plain_hashes[i] = hex_lower(SHA256(chunk_i 明文))`，与 `chunks` 等长同序；空文件为空数组且 `chunks=[]`。
+   `chunk_plain_hashes[i] = hex_lower(SHA256(chunk_i 明文))`，与 `chunks` 等长同序；空文件为空数组且 `chunks=[]`。建议在明文 JSON 中额外包含单调递增的 `"revision": <int64>`（或使用 `encrypted_meta` AAD 绑定版本号），以便客户端检测服务端元数据回滚攻击。
 
 ### 1.4 统一错误响应体与全局错误码
 
@@ -84,8 +84,9 @@
 | `401` | `session_revoked` | Refresh Token 已过期/被吊销，或普通请求对应的 session 已吊销/过期；客户端清除本地登录态并跳转登录页 |
 | `403` | `forbidden` | Turnstile 校验失败或 `Origin` 校验不通过（scheme/host/port 须与服务一致）；他人 Vault 与不存在的 Vault 同样返回 `404`，不泄露存在性 |
 | `403` | `email_not_verified` | 启用邮箱验证且账号未验证时登录（密码校验通过后才报）；客户端提示查收验证邮件 |
-| `403` | `account_disabled` | 管理员禁用账号后登录/refresh |
-| `403` | `step_up_required` | `history/purge` 要求 access token 签发不超过 600 秒；客户端先 refresh 再重试 |
+| `403` | `account_disabled` | 管理员禁用账号后任何已鉴权请求/登录/refresh |
+| `403` | `registration_closed` | 服务端关闭开放注册或邮箱不在 `ALLOWED_EMAILS` 白名单内 |
+| `403` | `step_up_required` | `history/purge`（`dry_run: false`）与 `DELETE /vaults/:vaultId` 要求 access token 签发不超过 600 秒；客户端先 refresh 再重试 |
 | `404` | `not_found` | Vault、文件、历史版本或密文块不存在 |
 | `409` | `stale_revision` | 提交或恢复时 `base_revision` / `expected_revision` 落后；客户端拉取 `/changes` 并在本地解密执行三方合并与冲突副本处理 |
 | `409` | `path_conflict` | commit upsert 或 restore 时 `path_hash` 命中其他活跃文件；`details` 含 `path_hash` 与 `conflicting_file_id`。restore 场景客户端在本地解密重命名并携带 `override_encrypted_path` 与 `override_path_hash` 重新提交 |
@@ -101,7 +102,7 @@
 
 `details` 字段可选，多数错误不携带。携带时形状固定：`stale_revision` 为 `{current_revision, current_cursor}`；`path_conflict` 为 `{path_hash, conflicting_file_id}`；`missing_blobs` 为 `{missing: [hash...]}`；`quota_exceeded` 为 `{quota_bytes, used_bytes}`；`rate_limited` 为 `{retry_after}`（秒，同时有 `Retry-After` 响应头）。
 
-服务端硬性限流（D1 固定窗口，窗口按 epoch 对齐，成功请求也计数，字段校验失败不计数；IPv6 按 /64 前缀分桶）：登录同一 IP 60 次/10 分钟（Turnstile 校验前计数，防放大）、同一 IP+邮箱 20 次/10 分钟、同一邮箱全局 100 次/小时；注册同一 IP 20 次/小时（Turnstile 前计数）；refresh 同一 IP 60 次/10 分钟。
+服务端硬性限流（D1 固定窗口，窗口按 epoch 对齐，成功请求也计数，字段校验失败不计数；IPv6 按 /64 前缀分桶）：登录同一 IP 60 次/10 分钟（Turnstile 校验前计数，防放大）、同一 IP+邮箱 20 次/10 分钟、同一邮箱全局 100 次/小时；注册同一 IP 20 次/小时（Turnstile 前计数）；refresh 同一 IP 60 次/10 分钟；密码重置 `reset-password` 同一 IP 20 次/小时；管理端点 `/api/v1/admin/*` 同一 IP 60 次/10 分钟。所有 JSON 与错误响应统一携带 `Cache-Control: no-store`。
 请求体上限逐端点：普通 JSON 256KiB；可选体接口（refresh/logout 等）16KiB；`commits` 16MiB；DO 接口（`blobs/missing`、`restore`、`history/purge` 等）64KiB。密码 ≥12 字符且 ≤1024 字节；chunk 引用上限为**每个 mutation** ≤65536；单块 ≤2,097,193 字节；`encrypted_path` ≤8192 字符、`encrypted_meta` ≤65536 字符。超限返回 `400 bad_request`。
 
 ---
@@ -179,7 +180,8 @@
       "platform": "android",
       "last_active_at": 1798598400000,
       "created_at": 1798000000000,
-      "is_current": false
+      "is_current": false,
+      "security_event": null
     }
   ]
 }
@@ -192,11 +194,11 @@
 
 - **`GET /api/v1/config`**（无需鉴权）：返回 `{"turnstile_site_key": "<site key>" | null, "email_verification_enabled": bool, "registration_enabled": bool}`。部署者把 site key 配在 Worker var `TURNSTILE_SITE_KEY`（公开值），客户端运行时拉取渲染 Turnstile widget。`turnstile_site_key: null` 只表示部署者未配 var，**不等于** Turnstile 已关闭（服务端仍强制校验，本地 bypass 部署接受占位 token）；客户端不应长期缓存 config，登录/注册前拉取。
 - **`GET /api/v1/health`**（无需鉴权）：`{status, db, version}`，D1 不可达时 `503`。
-- **管理端点**（部署者 `ADMIN_TOKEN` secret 启用，未配置返回 `404`，`Authorization: Bearer <ADMIN_TOKEN>`）：`GET /api/v1/admin/stats`、`GET /api/v1/admin/users`、`PATCH /api/v1/admin/users/:userId`（`{quota_bytes, disabled}`，禁用吊销全部 session 并阻止 login/refresh，登录返回 `403 account_disabled`）、`GET /api/v1/admin/export`（D1 元数据全量 JSON，不含 R2 密文块）。
+- **管理端点**（部署者 `ADMIN_TOKEN` secret 启用，须 ≥32 字节，未配置或长度不足返回 `404`，`Authorization: Bearer <ADMIN_TOKEN>`，带 60 次/10 分钟 IP 限流）：`GET /api/v1/admin/stats`、`GET /api/v1/admin/users`、`PATCH /api/v1/admin/users/:userId`（`{quota_bytes, disabled}`，禁用吊销全部 session 并阻止 login/refresh，登录返回 `403 account_disabled`）、`GET /api/v1/admin/export`（D1 元数据全量 JSON，不含 R2 密文块）。
 
 ### 2.6 邮箱验证与密码重置（部署者配置邮件后启用）
 
-部署者配置 `RESEND_API_KEY` 与 `EMAIL_FROM`（secret/vars）后启用；未配置时注册直接可用、忘记密码接口恒返回通用成功（不发送邮件），保持自托管零配置。token 为 32 字节随机值，服务端只存 SHA-256 哈希，一次性消费。
+部署者配置 `BREVO_API_KEY` 或 `RESEND_API_KEY` 与 `EMAIL_FROM`（secret/vars）后启用；未配置时注册直接可用、忘记密码接口恒返回通用成功（不发送邮件），保持自托管零配置。注册访问控制可通过 `ALLOW_REGISTRATION` 与 `ALLOWED_EMAILS` 配置（受限时返回 `403 registration_closed`）。token 为 32 字节随机值，服务端只存 SHA-256 哈希，一次性消费。若注册时验证邮件投递失败，服务端自动回滚未验证账号。
 
 - **注册**：启用邮件时 `POST /api/v1/auth/register` 返回 `201 {"status":"verification_required"}`（非错误码，不签发 session，客户端不得存 token），验证邮件链接为 `{origin}/verify-email?token=...`（24 小时有效）。未验证账号登录返回 `403 email_not_verified`（密码校验通过后才报）。
 - **`POST /api/v1/auth/verify-email`** `{token}` → `200 {"status":"verified"}`；无效/过期/已用 `400`。
@@ -304,7 +306,7 @@
 ### 3.4 更新、删除 Vault 与签发同步令牌
 
 - `PATCH /api/v1/vaults/:vaultId`：修改 `name`、`retention_days`（范围 `1..3650`）、`max_versions`（范围 `1..1000`），返回 `200 OK`。
-- `DELETE /api/v1/vaults/:vaultId`：在 D1 标记 `deleted_at`，通知 DO 断开所有连接（close code `1000`）并启动后台分批清理 R2 密文块，返回 `202 Accepted`。
+- `DELETE /api/v1/vaults/:vaultId`：要求近期重新认证（`step_up_required`，access token 签发 ≤600 秒）。服务端先通知 DO 写入墓碑、断开所有连接（close code `1000`）并启动后台分批清理 R2 密文块，确认 DO 落盘后再在 D1 标记 `deleted_at` 并清理配额预留，返回 `202 Accepted`（DO 不可达时 fail-closed 返回 `500`）。
 - `POST /api/v1/vaults/:vaultId/sync-token`：签发短期 WebSocket 同步令牌：
 ```json
 {
@@ -325,7 +327,7 @@
 
 - **端点**：`POST /api/v1/vaults/:vaultId/blobs/missing`
 - **鉴权**：必需
-- **限制**：`hashes` 数组长度固定 `1..200`。注意：查询不续期未引用 blob 的 120 秒 GC 宽限（见 4.2），只有重新上传才重置。
+- **限制**：`hashes` 数组长度固定 `1..200`。注意：查询不续期未引用 blob 的 GC 宽限（见 4.2），只有重新上传才重置。
 
 **请求体**：
 ```json
@@ -353,8 +355,8 @@
   - `Content-Type: application/octet-stream`
   - `Content-Length: <bytes>`（单块上限固定 `2,097,193` 字节，即 2 MiB 明文 + 41 字节加密头尾封装）
 - **服务端行为**：校验密文块格式（`version == 0x01`、长度 41..2,097,193 字节）与请求体 `sha256 == ciphertextSha256`（不一致返回 `400 bad_request` 且不落盘），将请求体写入 R2 对象 `vaults/{vaultId}/{ciphertextSha256}`，并在 DO 中登记块存在（若已存在则幂等返回 `200 OK` 且跳过配额校验；块正在被 GC 回收时返回 `409 conflict`，客户端稍后重试）。
-- **配额预留**：新块上传先原子预留配额（并发上传不会超卖）。预留保留 120 秒，期间与已回写的 `used_bytes` 存在双重计数窗口，临界时可能误报 `413 quota_exceeded`，客户端稍后重试即可。
-- **未引用宽限（重要）**：新登记且尚未被任何版本引用的 blob，从登记起 **120 秒**后即可被 GC 物理删除。客户端必须在宽限内完成 commit 引用它；大文件慢上传时最早的块可能先过期，commit 返回 `missing_blobs` 后按 `details.missing` 补传（重新上传重置宽限）再重试。
+- **配额预留**：新块上传先原子预留配额（并发上传不会超卖）。DO 统计回写 D1 时立即清理已结清预留（兜底 TTL 300 秒），避免批量上传期间长时间双重计数。
+- **未引用宽限（重要）**：新登记且从未被版本引用的在途上传 blob（`ever_referenced = 0`）享有 **1800 秒（30 分钟）** 上传宽限，避免大文件慢速分块上传中途被 GC 误删；曾被引用但被清理/覆盖后归零的历史孤儿块（`ever_referenced = 1`）适用 **120 秒** 宽限期。超时未 commit 的块被回收后，commit 返回 `missing_blobs`，客户端按 `details.missing` 补传再重试即可。
 - **响应（`201 Created` / `200 OK`）**：
 ```json
 {
@@ -375,12 +377,13 @@
 - **端点**：`POST /api/v1/vaults/:vaultId/commits`
 - **鉴权**：必需
 - **限制**：`mutations` 数组长度固定 `1..50`，请求体上限 16MiB；每个 mutation 的 `chunks` ≤65536，`ciphertext_bytes` 不得超过 chunk 总容量。新建文件时 `base_revision` 必须传 `0`，否则返回 `400 bad_request`。请求体 `device_id` 必须与登录 session 的 device 一致，否则返回 `403 forbidden`。
-- **原子性**：同一 commit 内重复 `file_id` 的 mutation 按顺序生效（后者看到前者的 revision）；任一 mutation 失败则整个事务回滚，不产生部分提交。
+- **原子性与幂等性**：同一 commit 内重复 `file_id` 的 mutation 按顺序生效（后者看到前者的 revision）；任一 mutation 失败则整个事务回滚，不产生部分提交。客户端可携带可选 `idempotency_key`（1..128 字符，按 `device_id` 隔离，保留 10 分钟），网络超时重试携带相同 key 时服务端直接返回原提交结果，避免误触发 `409 stale_revision`。
 
 **请求体**：
 ```json
 {
   "device_id": "dev_01J...",
+  "idempotency_key": "01J...optional-client-retry-key",
   "mutations": [
     {
       "op": "upsert",
@@ -456,7 +459,35 @@
 ```
 > `op` 枚举为 `upsert` / `delete` / `restore`。`delete` 载荷为删除前文件快照（`encrypted_path`/`path_hash`/`encrypted_meta`/`ciphertext_bytes` 为删除前的值），`chunks` 固定为 `[]`，`deleted_at` 为删除变更时间。
 > `latest_cursor` 返回服务端真实最新游标：若客户端 `after_cursor` 大于它，说明游标超前（Vault 重建等分叉场景），客户端应做全量重同步。
-> changelog 每条带完整元数据快照，保留 180 天；超过保留窗口的条目被删除，`after_cursor` 落后于保留窗口的客户端收到 `410 cursor_expired`，必须全量重同步；全量重同步从 `after_cursor=0` 拉取豁免过期检查、不会返回 `410`，但只返回保留窗口内的条目，窗口外已删文件不会出现，客户端全量重放时对本地多出的文件须保守保留、不得据缺席删除。版本被 purge（含自动保留清理与 `deleted_only`）后，对应 changelog 快照字段在库中置 SQL NULL，changes 响应中 `encrypted_path`/`path_hash`/`encrypted_meta`/`ciphertext_bytes`/`chunks` 均为 null（`chunks` 为 null 而非空数组），只保留 `file_id`/`op`/`revision`/`deleted_at` 供迟到客户端应用变更；被 coalesce 的版本快照保留到保留窗口过期。下载租约只对仍被现存版本引用、或仍在 120 秒宽限期内的待提交密文块发放；已 purge 且过宽限期的 hash 不能再租约保活。
+> changelog 每条带完整元数据快照，保留 180 天；超过保留窗口的条目被删除，`after_cursor` 落后于保留窗口的客户端收到 `410 cursor_expired`，必须全量重同步；全量重同步从 `after_cursor=0` 拉取豁免过期检查、不会返回 `410`，但只返回保留窗口内的条目，窗口外已删文件不会出现，客户端全量重放时对本地多出的文件须保守保留、不得据缺席删除。版本被 purge（含自动保留清理与 `deleted_only`）后，对应 changelog 快照字段在库中置 SQL NULL，changes 响应中 `encrypted_path`/`path_hash`/`encrypted_meta`/`ciphertext_bytes`/`chunks` 均为 null（`chunks` 为 null 而非空数组），只保留 `file_id`/`op`/`revision`/`deleted_at` 供迟到客户端应用变更；被 coalesce 的版本快照保留到保留窗口过期。下载租约只对仍被现存版本引用、或仍在宽限期内（在途上传 1800 秒 / 历史孤儿 120 秒）的密文块发放；已 purge 且过宽限期的 hash 不能再租约保活。
+
+### 4.6 分页拉取当前活跃文件全量快照（Snapshot）
+
+- **端点**：`GET /api/v1/vaults/:vaultId/snapshot?after_file_id=<fileId>&limit=<1..200>`
+- **鉴权**：必需（仅 KMP 终端，默认 `limit = 100`）
+- **用途**：用于新设备首次同步或收到 `410 cursor_expired` 后的全量重同步，直接分页读取 `files` 表当前活跃文件（不含已软删除文件），避免从 `after_cursor=0` 重放全部历史 changelog。客户端在分页期间若发现 `snapshot_cursor` 推进，完成快照拉取后以第一页记录的 `snapshot_cursor` 为起点继续拉取 `/changes` 即可无缝追平。
+
+**响应（`200 OK`）**：
+```json
+{
+  "snapshot_cursor": 483,
+  "has_more": false,
+  "next_after_file_id": null,
+  "files": [
+    {
+      "file_id": "fil_01J...",
+      "version_id": "ver_01J5",
+      "revision": 5,
+      "encrypted_path": "base64url_aead_path...",
+      "path_hash": "a1b2c3d4e5f6...",
+      "encrypted_meta": "base64url_aead_meta...",
+      "ciphertext_bytes": 4912,
+      "chunks": ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"],
+      "updated_at": 1798598412000
+    }
+  ]
+}
+```
 
 ---
 
@@ -560,10 +591,10 @@
 
 | `mode` 取值 | 必填参数 | 清理范围 | 调用方 |
 | --- | --- | --- | --- |
-| `all_history` | 无 | 清理全 Vault 除当前最新版本外的全部历史版本 | KMP 终端 |
-| `older_than_days` | `days`（1..36500） | 清理早于 `now - days * 86400000` 的非当前历史版本 | KMP 终端 |
-| `keep_latest` | `keep_count`（`>= 0` 整数） | 每个文件仅保留最近 `keep_count` 个历史版本 | KMP 终端 |
-| `deleted_only` | 无 | 彻底清空回收站中全部软删除文件及其所有历史版本 | KMP 终端 |
+| `all_history` | 无 | 清理全 Vault 除当前最新版本外的全部历史版本 | KMP 终端 / Web 看板 |
+| `older_than_days` | `days`（1..36500） | 清理早于 `now - days * 86400000` 的非当前历史版本 | KMP 终端 / Web 看板 |
+| `keep_latest` | `keep_count`（`>= 0` 整数） | 每个文件仅保留最近 `keep_count` 个历史版本 | KMP 终端 / Web 看板 |
+| `deleted_only` | 无 | 彻底清空回收站中全部软删除文件及其所有历史版本 | KMP 终端 / Web 看板 |
 | `file_history` | `file_id`（及非空 `version_ids` 数组） | 清理单个文件的指定历史版本；文件不存在返回 `404` | 仅 KMP 终端 |
 
 > `dry_run` 缺省为 `false`：漏传即执行真实清理，预估时必须显式传 `true`。`all_history` / `older_than_days` / `keep_latest` 与自动保留清理（5.6）都不会删除已删除文件的最后内容版本，回收站保持可恢复；只有 `deleted_only` 与 `file_history` 显式清理可以。`reclaimable_bytes` 只统计引用计数将归零的 blob 字节。
@@ -593,7 +624,7 @@
 }
 ```
 > 注：`status` 枚举值固定为 `idle`（无待回收块）与 `running`（存在待回收孤儿块）。统计口径为全部 `ref_count = 0` 的 blob，包含刚上传尚未 commit 的在途块（与 dashboard 的 `reclaiming_bytes` 口径不同）。
-> GC 参数：未引用 blob 宽限 120 秒后可回收；每批最多删除 100 个，满批时约 1 秒后继续；回收 claim 超过 600 秒未完成视为放弃，可被后续 alarm 重新 claim。purge 后空间释放是异步的，以本接口 `status` 回到 `idle` 为准。
+> GC 参数：历史孤儿 blob 宽限 120 秒后可回收，从未被引用的在途上传 blob 宽限 1800 秒（30 分钟）后可回收；每批最多删除 100 个，满批时约 1 秒后继续；回收 claim 超过 600 秒未完成视为放弃，可被后续 alarm 重新 claim。purge 后空间释放是异步的，以本接口 `status` 回到 `idle` 为准。
 
 ### 5.6 自动保留清理
 
