@@ -190,7 +190,7 @@
 
 ### 2.5 公开配置、健康检查与管理端点
 
-- **`GET /api/v1/config`**（无需鉴权）：返回 `{"turnstile_site_key": "<site key>" | null, "email_verification_enabled": bool}`。部署者把 site key 配在 Worker var `TURNSTILE_SITE_KEY`（公开值），客户端运行时拉取渲染 Turnstile widget。`turnstile_site_key: null` 只表示部署者未配 var，**不等于** Turnstile 已关闭（服务端仍强制校验，本地 bypass 部署接受占位 token）；客户端不应长期缓存 config，登录/注册前拉取。
+- **`GET /api/v1/config`**（无需鉴权）：返回 `{"turnstile_site_key": "<site key>" | null, "email_verification_enabled": bool, "registration_enabled": bool}`。部署者把 site key 配在 Worker var `TURNSTILE_SITE_KEY`（公开值），客户端运行时拉取渲染 Turnstile widget。`turnstile_site_key: null` 只表示部署者未配 var，**不等于** Turnstile 已关闭（服务端仍强制校验，本地 bypass 部署接受占位 token）；客户端不应长期缓存 config，登录/注册前拉取。
 - **`GET /api/v1/health`**（无需鉴权）：`{status, db, version}`，D1 不可达时 `503`。
 - **管理端点**（部署者 `ADMIN_TOKEN` secret 启用，未配置返回 `404`，`Authorization: Bearer <ADMIN_TOKEN>`）：`GET /api/v1/admin/stats`、`GET /api/v1/admin/users`、`PATCH /api/v1/admin/users/:userId`（`{quota_bytes, disabled}`，禁用吊销全部 session 并阻止 login/refresh，登录返回 `403 account_disabled`）、`GET /api/v1/admin/export`（D1 元数据全量 JSON，不含 R2 密文块）。
 

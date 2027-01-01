@@ -101,6 +101,33 @@ fn session_response(
 /// auto-verifies and behavior is unchanged, so self-hosters without a
 /// mail provider are not locked out. Brevo accepts free public domains
 /// that Resend rejects, which matters for zero-cost self-hosting.
+/// Registration gate for self-hosters. `ALLOW_REGISTRATION=false` closes
+/// sign-ups entirely; a non-empty `ALLOWED_EMAILS` (comma-separated)
+/// restricts registration to those addresses and auto-verifies them, so a
+/// private deployment needs no working mail delivery. Unset = open.
+pub(super) fn registration_open(env: &Env) -> bool {
+    !matches!(
+        env_str(env, "ALLOW_REGISTRATION", "true")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "false" | "0" | "no"
+    )
+}
+
+pub(super) fn email_allowlisted(env: &Env, email: &str) -> bool {
+    env_str(env, "ALLOWED_EMAILS", "")
+        .split(',')
+        .map(|e| e.trim().to_ascii_lowercase())
+        .any(|e| !e.is_empty() && e == email)
+}
+
+fn allowlist_configured(env: &Env) -> bool {
+    env_str(env, "ALLOWED_EMAILS", "")
+        .split(',')
+        .any(|e| !e.trim().is_empty())
+}
+
 pub(super) fn email_configured(env: &Env) -> bool {
     let has_key = !env_str(env, "RESEND_API_KEY", "").is_empty()
         || !env_str(env, "BREVO_API_KEY", "").is_empty();
@@ -426,6 +453,14 @@ pub(super) async fn register(mut req: Request, env: &Env) -> ApiResult<Response>
     )
     .await?;
     verify_turnstile(env, &req, &body.turnstile_token).await?;
+    let allowlisted = email_allowlisted(env, &email);
+    if !registration_open(env) || (allowlist_configured(env) && !allowlisted) {
+        return Err(ApiError::new(
+            403,
+            "registration_closed",
+            "registration is closed on this server",
+        ));
+    }
     let existing =
         db_first::<EmailRow>(&db, "SELECT id FROM users WHERE email = ?1", &[js(&email)]).await?;
     if existing.is_some() {
@@ -440,7 +475,7 @@ pub(super) async fn register(mut req: Request, env: &Env) -> ApiResult<Response>
     let now = now();
     let user_id = new_id("usr");
     let quota = DEFAULT_QUOTA_BYTES;
-    let needs_verification = email_configured(env);
+    let needs_verification = email_configured(env) && !allowlisted;
     let user_stmt = db
         .prepare(
             "INSERT INTO users (id, email, password_hash, quota_bytes, email_verified_at, created_at, updated_at) \

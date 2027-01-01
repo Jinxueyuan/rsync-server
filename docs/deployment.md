@@ -93,6 +93,8 @@ the Turnstile widget.
 | `RESEND_API_KEY` | secret | optional | Enables email verification + password reset via Resend (with `EMAIL_FROM`). Takes precedence over Brevo. |
 | `BREVO_API_KEY` | secret | optional | Enables email verification + password reset via Brevo (with `EMAIL_FROM`). Accepts free public domains Resend rejects. |
 | `EMAIL_FROM` | var | optional | Sender for verification/reset mail. |
+| `ALLOW_REGISTRATION` | var | optional | `false` closes sign-ups (existing accounts still log in). Default open. |
+| `ALLOWED_EMAILS` | var | optional | Comma-separated allowlist: only these addresses may register, and they skip email verification. Unset = no restriction. |
 | `SYNC_TOKEN_TTL_SECONDS` | var | no (120) | WebSocket sync-token lifetime, clamped 30..3600. |
 | `SOCKET_AUTH_SECONDS` | var | no (900) | WebSocket re-authentication interval, clamped 60..86400. |
 | `DEFAULT_RETENTION_DAYS` | var | no (30) | Default version-history retention (days) for new vaults. Deleted files in the recycle bin do not auto-expire; only non-current versions older than this (or beyond max_versions) are pruned, and a deleted file's last content version is always kept. |

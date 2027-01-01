@@ -225,6 +225,7 @@ async fn dispatch(req: Request, env: &Env) -> ApiResult<Response> {
                 &json!({
                     "turnstile_site_key": if site_key.is_empty() { Value::Null } else { json!(site_key) },
                     "email_verification_enabled": email_configured(env),
+                    "registration_enabled": registration_open(env),
                 }),
                 200,
             ))
