@@ -456,7 +456,7 @@
 ```
 > `op` 枚举为 `upsert` / `delete` / `restore`。`delete` 载荷为删除前文件快照（`encrypted_path`/`path_hash`/`encrypted_meta`/`ciphertext_bytes` 为删除前的值），`chunks` 固定为 `[]`，`deleted_at` 为删除变更时间。
 > `latest_cursor` 返回服务端真实最新游标：若客户端 `after_cursor` 大于它，说明游标超前（Vault 重建等分叉场景），客户端应做全量重同步。
-> changelog 每条带完整元数据快照，保留 180 天；超过保留窗口的条目被删除，`after_cursor` 落后于保留窗口的客户端收到 `410 cursor_expired`，必须全量重同步；`after_cursor=0` 豁免过期检查，但只返回保留窗口内的条目，窗口外已删文件不会出现，客户端全量重放时对本地多出的文件须保守保留、不得据缺席删除。版本被 purge（含自动保留清理与 `deleted_only`）后，对应 changelog 快照字段在库中置 SQL NULL，changes 响应中 `encrypted_path`/`path_hash`/`encrypted_meta`/`ciphertext_bytes`/`chunks` 均为 null（`chunks` 为 null 而非空数组），只保留 `file_id`/`op`/`revision`/`deleted_at` 供迟到客户端应用变更；被 coalesce 的版本快照保留到保留窗口过期。下载租约只对仍被现存版本引用、或仍在 120 秒宽限期内的待提交密文块发放；已 purge 且过宽限期的 hash 不能再租约保活。
+> changelog 每条带完整元数据快照，保留 180 天；超过保留窗口的条目被删除，`after_cursor` 落后于保留窗口的客户端收到 `410 cursor_expired`，必须全量重同步；全量重同步从 `after_cursor=0` 拉取豁免过期检查、不会返回 `410`，但只返回保留窗口内的条目，窗口外已删文件不会出现，客户端全量重放时对本地多出的文件须保守保留、不得据缺席删除。版本被 purge（含自动保留清理与 `deleted_only`）后，对应 changelog 快照字段在库中置 SQL NULL，changes 响应中 `encrypted_path`/`path_hash`/`encrypted_meta`/`ciphertext_bytes`/`chunks` 均为 null（`chunks` 为 null 而非空数组），只保留 `file_id`/`op`/`revision`/`deleted_at` 供迟到客户端应用变更；被 coalesce 的版本快照保留到保留窗口过期。下载租约只对仍被现存版本引用、或仍在 120 秒宽限期内的待提交密文块发放；已 purge 且过宽限期的 hash 不能再租约保活。
 
 ---
 
@@ -607,7 +607,7 @@
 
 - **连接地址**：`wss://<host>/api/v1/vaults/:vaultId/ws`
 - **子协议鉴权头**：`Sec-WebSocket-Protocol: sync.v1, sync.auth.<sync_token>`。必须包含 `sync.v1` 且只能有一个 `sync.auth.*`，否则握手失败。
-- **服务端响应**：校验 `sync_token` 签名、有效期（默认 120 秒）与 `vault_id` 一致性后，调用 `state.accept_web_socket(ws)` 并返回选中子协议 `sync.v1`。sync token 带 `jti` 且**握手一次性消费**：同一 token 第二次握手返回 `401`，重连须重新签发；同一连接内 `reauthenticate` 服务端不消费 jti（复用当前 token 不会被拒），但协议要求客户端每次续期先调 `/sync-token` 取新令牌（见 §6.3），不要依赖复用。
+- **服务端响应**：校验 `sync_token` 签名、有效期（默认 120 秒）与 `vault_id` 一致性后，调用 `state.accept_web_socket(ws)` 并返回选中子协议 `sync.v1`。sync token 带 `jti` 且**握手一次性消费**：同一 token 第二次握手返回 `401`，重连须重新签发；同一连接内 `reauthenticate` 不消费 jti：复用当前 token 续期与每次先调 `/sync-token` 取新令牌（§6.3 写法）两种都合法，服务端均接受；新令牌仍须同 session、同 device。
 - **握手失败形态**：返回 HTTP 错误（`400` 子协议不合规、`401` token 无效/过期、`403` session 吊销或 Web session），不是 WebSocket close code；客户端按 HTTP 状态处理，不要等 close 帧。
 
 ### 6.2 零唤醒休眠心跳规范
