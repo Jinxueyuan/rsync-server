@@ -16,6 +16,7 @@ wrangler r2 bucket create sync-blobs
 wrangler d1 migrations apply sync-db --remote
 wrangler secret put JWT_SECRET        # random, at least 32 chars
 wrangler secret put TURNSTILE_SECRET
+# also set TURNSTILE_SITE_KEY in wrangler.jsonc vars (native clients fetch it from /api/v1/config)
 cd web && npm ci && VITE_TURNSTILE_SITE_KEY=<site key> npm run build && cd ..
 wrangler deploy
 ```

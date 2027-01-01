@@ -86,12 +86,12 @@ the Turnstile widget.
 | --- | --- | --- | --- |
 | `JWT_SECRET` | secret | yes | HS256 signing key, ≥32 chars. Rotating it invalidates all access/sync tokens (sessions survive via refresh). |
 | `TURNSTILE_SECRET` | secret | yes | Turnstile secret key. |
-| `TURNSTILE_SITE_KEY` | var | recommended | Public site key served by `GET /api/v1/config`. |
+| `TURNSTILE_SITE_KEY` | var | required for native clients | Public site key served by `GET /api/v1/config`; without it native clients cannot render the Turnstile widget. |
 | `RESEND_API_KEY` | secret | optional | Enables email verification + password reset (with `EMAIL_FROM`). |
 | `EMAIL_FROM` | var | optional | Sender for verification/reset mail. |
 | `SYNC_TOKEN_TTL_SECONDS` | var | no (120) | WebSocket sync-token lifetime, clamped 30..3600. |
 | `SOCKET_AUTH_SECONDS` | var | no (900) | WebSocket re-authentication interval, clamped 60..86400. |
-| `DEFAULT_RETENTION_DAYS` | var | no (30) | Default deleted-file retention for new vaults. |
+| `DEFAULT_RETENTION_DAYS` | var | no (30) | Default version-history retention (days) for new vaults. Deleted files in the recycle bin do not auto-expire; only non-current versions older than this (or beyond max_versions) are pruned, and a deleted file's last content version is always kept. |
 | `DEFAULT_MAX_VERSIONS_PER_FILE` | var | no (30) | Default version cap for new vaults. |
 | `ADMIN_TOKEN` | secret | optional | Enables `/api/v1/admin/*` (stats, user quota/disable, metadata export). Unset = endpoints return 404. |
 | `ALLOW_DEV_BYPASS` | `.dev.vars` only | never in production | Accepts any non-empty Turnstile token locally. |

@@ -37,17 +37,20 @@
 1. **零明文原则**：服务端拒绝接收明文文件路径与未加密密钥。所有 `encrypted_path`、`encrypted_meta`、`wrapped_vault_key` 均固定为无填充 `base64url` 编码的 AEAD 密文。
 2. **算法固定值**：
    - 主密钥派生：`Argon2id`，推荐参数 `m_kib = 65536`、`t = 3`、`p = 1`、32 字节随机盐；服务端接受范围为 `m_kib` 16384..262144、`t` 2..5、`p` 1..4 且 `m_kib*t` ≤524288，超出返回 `400 bad_request`。
-   - 子密钥派生：`HKDF-SHA256`（RFC 5869 完整 Extract+Expand）：`IKM = VaultKey`（32 字节），`salt = 32 字节全零`（RFC 5869 缺省），`PRK = HKDF-Extract(salt, IKM)`，`ContentKey = HKDF-Expand(PRK, info=UTF8("sync.v1.content"), 32)`，`PathKey = HKDF-Expand(PRK, info=UTF8("sync.v1.path"), 32)`，`PathMacKey = HKDF-Expand(PRK, info=UTF8("sync.v1.path_mac"), 32)`。注意 libsodium 的 `crypto_kdf_hkdf_sha256_*` 接口对应 Extract/Expand 两步，不得只做 Expand 直接以 VaultKey 为 PRK。
+   - 子密钥派生（**HKDF-Expand-only，已部署线缆格式，不得更改**）：不做 HKDF-Extract、无 salt，`PRK := VaultKey`（32 字节 CSPRNG，本身均匀随机）；输出 32 字节等于 HashLen，每把子密钥一轮：`ContentKey = HMAC-SHA256(PRK, UTF8("sync.v1.content") || 0x01)`，`PathKey = HMAC-SHA256(PRK, UTF8("sync.v1.path") || 0x01)`，`PathMacKey = HMAC-SHA256(PRK, UTF8("sync.v1.path_mac") || 0x01)`。与 recovery KEK 的完整 HKDF（Extract+Expand，见 §1.3 第 8 点）不同。
    - 认证加密：`XChaCha20-Poly1305`（24 字节 CSPRNG Nonce + 16 字节 Tag）。
 3. **密文块二进制格式**：`[version(1B)=0x01 | nonce(24B) | ciphertext | poly1305_tag(16B)]`，明文固定按 **2 MiB（2,097,152 字节）** 切块。服务端上传时校验首字节 `version == 0x01` 且总长度在 41..2,097,193 字节之间，不满足返回 `400 bad_request`。
 4. **CAS 哈希与字节数口径**：协议中全部 `sha256` 均为完整密文块字节流的 SHA-256（小写 64 位十六进制）；`ciphertext_bytes` 为密文块总字节数。
 5. **AAD 绑定规则**：
    - 内容块 AAD：`UTF8("sync.v1.chunk:") || UTF8(vault_id) || 0x00 || UTF8(file_id) || 0x00 || uint32_be(chunk_index)`
-   - 路径密文 AAD：`UTF8("sync.v1.path:") || UTF8(vault_id) || 0x00 || UTF8(file_id)`
+   - 路径密文 AAD：`UTF8("sync.v1.path:") || UTF8(vault_id) || 0x00 || UTF8(file_id)`；`encrypted_path`/`encrypted_meta` 线缆格式为 PathKey 加密的 `[0x01 | nonce(24) | ciphertext | tag(16)]` 后无填充 base64url，明文分别为规范化路径 UTF-8 与 meta JSON UTF-8
    - 元数据密文 AAD：`UTF8("sync.v1.meta:") || UTF8(vault_id) || 0x00 || UTF8(file_id)`
-   - VaultKey 封装 AAD（`key_version >= 2` 强制）：`UTF8("sync.v1.vault-key-wrap:") || UTF8(vault_id) || 0x00 || UTF8(user_id) || 0x00 || uint64_be(key_version)`；Recovery Key 封装 AAD：`UTF8("sync.v1.recovery-key-wrap:") || UTF8(vault_id) || 0x00 || UTF8(user_id) || 0x00 || uint64_be(key_version)`。`key_version == 1` 的存量信封无 AAD（历史兼容），客户端解封失败时应提示口令错误或信封被篡改；轮换到 `key_version >= 2` 后服务端调包/回滚信封会被 AEAD 校验当场发现。
-6. **路径盲索引**：明文路径经 UTF-8 NFC 规范化、正斜杠 `/` 分隔、去除首尾 `/` 后计算 `path_hash = hex_lower(HMAC-SHA256(PathMacKey, normalized_path))`。
-7. **加密扩展元数据（`encrypted_meta`）**：必填字段，加密前的明文 JSON 固定为：
+   - VaultKey 封装 AAD（`key_version >= 2` 强制）：`UTF8("sync.v1.vault-key-wrap:") || UTF8(vault_id) || 0x00 || UTF8(user_id) || 0x00 || uint64_be(key_version)`；Recovery Key 封装 AAD：`UTF8("sync.v1.recovery-key-wrap:") || UTF8(vault_id) || 0x00 || UTF8(user_id) || 0x00 || uint64_be(key_version)`。`key_version == 1` 的存量信封无 AAD（历史兼容）。`key_version` 是整信封 CAS 修订号（每次轮换 +1，范围 1..1000），不表示 VaultKey 更换；真 VaultKey 轮换（换钥重加密）尚未实现。
+   - carried-wrap 例外：每次轮换只 fresh-wrap 持有秘密的一侧，另一侧逐字携带（carried），其 AAD 可保留旧 `key_version`，recovery carried wrap 甚至可为空 AAD；解封依次试当前版本递减至 2 的 AAD（recovery 侧另接受空 AAD，passphrase 侧不接受）。跨 vault/user 调包仍被 AEAD 发现；整信封回滚靠客户端本地单调 `key_version` pin 拦截，新设备无 pin 时信任首个信封。AAD 中 `user_id` 为 auth 响应 `user.id`，`vault_id` 由服务端分配。
+6. **信封字段编码**：`kdf_salt` 32B、`wrapped_vault_key` 48B（32B 密文+16B tag）、`wrap_nonce` 24B，recovery 两字段同为 48/24B 且同有同无；全部无填充 base64url，**无** `0x01||nonce||` 前缀，nonce 为独立字段。
+7. **Recovery Key 展示编码与 KEK**：`payload = 0x01 || rawKey(32B) || checksum(2B)`，`checksum = SHA-256(UTF8("sync.v1.recovery-key-checksum:") || 0x01 || rawKey)[0..2)`；展示为 Base32-RFC4648(payload) 共 56 字符、每 4 字符连字符分组。`KEK = HKDF-SHA256 完整 RFC 5869(IKM=rawKey, salt=32 字节全零, info=UTF8("sync.v1.recovery-kek"), L=32)`，与子密钥 Expand-only 明确区分；recovery wrap 为 `XChaCha20-Poly1305(KEK, VaultKey, recovery AAD, 24B nonce)`。
+8. **路径盲索引**：明文路径经 UTF-8 NFC 规范化、正斜杠 `/` 分隔、去除首尾 `/` 后计算 `path_hash = hex_lower(HMAC-SHA256(PathMacKey, normalized_path))`。
+9. **加密扩展元数据（`encrypted_meta`）**：必填字段，加密前的明文 JSON 固定为：
    ```json
    {
      "client_mtime_ms": 1798598400000,
@@ -55,6 +58,7 @@
      "chunk_plain_hashes": ["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"]
    }
    ```
+   `chunk_plain_hashes[i] = hex_lower(SHA256(chunk_i 明文))`，与 `chunks` 等长同序；空文件为空数组且 `chunks=[]`。
 
 ### 1.4 统一错误响应体与全局错误码
 
@@ -79,6 +83,8 @@
 | `401` | `unauthorized` | 未携带凭证或 Access Token 已过期，客户端调用 `/api/v1/auth/refresh`；**例外**：登录失败也返回此码，此时不应触发 refresh，应提示凭据错误 |
 | `401` | `session_revoked` | Refresh Token 已过期/被吊销，或普通请求对应的 session 已吊销/过期；客户端清除本地登录态并跳转登录页 |
 | `403` | `forbidden` | Turnstile 校验失败或 `Origin` 校验不通过（scheme/host/port 须与服务一致）；他人 Vault 与不存在的 Vault 同样返回 `404`，不泄露存在性 |
+| `403` | `email_not_verified` | 启用邮箱验证且账号未验证时登录（密码校验通过后才报）；客户端提示查收验证邮件 |
+| `403` | `account_disabled` | 管理员禁用账号后登录/refresh |
 | `403` | `step_up_required` | `history/purge` 要求 access token 签发不超过 600 秒；客户端先 refresh 再重试 |
 | `404` | `not_found` | Vault、文件、历史版本或密文块不存在 |
 | `409` | `stale_revision` | 提交或恢复时 `base_revision` / `expected_revision` 落后；客户端拉取 `/changes` 并在本地解密执行三方合并与冲突副本处理 |
@@ -184,7 +190,7 @@
 
 ### 2.5 公开配置、健康检查与管理端点
 
-- **`GET /api/v1/config`**（无需鉴权）：返回 `{"turnstile_site_key": "<site key>" | null, "email_verification_enabled": bool}`。部署者把 site key 配在 Worker var `TURNSTILE_SITE_KEY`（公开值），客户端运行时拉取渲染 Turnstile widget。
+- **`GET /api/v1/config`**（无需鉴权）：返回 `{"turnstile_site_key": "<site key>" | null, "email_verification_enabled": bool}`。部署者把 site key 配在 Worker var `TURNSTILE_SITE_KEY`（公开值），客户端运行时拉取渲染 Turnstile widget。`turnstile_site_key: null` 只表示部署者未配 var，**不等于** Turnstile 已关闭（服务端仍强制校验，本地 bypass 部署接受占位 token）；客户端不应长期缓存 config，登录/注册前拉取。
 - **`GET /api/v1/health`**（无需鉴权）：`{status, db, version}`，D1 不可达时 `503`。
 - **管理端点**（部署者 `ADMIN_TOKEN` secret 启用，未配置返回 `404`，`Authorization: Bearer <ADMIN_TOKEN>`）：`GET /api/v1/admin/stats`、`GET /api/v1/admin/users`、`PATCH /api/v1/admin/users/:userId`（`{quota_bytes, disabled}`，禁用吊销全部 session 并阻止 login/refresh，登录返回 `403 account_disabled`）、`GET /api/v1/admin/export`（D1 元数据全量 JSON，不含 R2 密文块）。
 
@@ -192,11 +198,11 @@
 
 部署者配置 `RESEND_API_KEY` 与 `EMAIL_FROM`（secret/vars）后启用；未配置时注册直接可用、忘记密码接口恒返回通用成功（不发送邮件），保持自托管零配置。token 为 32 字节随机值，服务端只存 SHA-256 哈希，一次性消费。
 
-- **注册**：启用邮件时 `POST /auth/register` 返回 `201 {"status":"verification_required"}` 且不签发 session，验证邮件链接为 `{origin}/verify-email?token=...`（24 小时有效）。未验证账号登录返回 `403 email_not_verified`（密码校验通过后才报）。
-- **`POST /auth/verify-email`** `{token}` → `200 {"status":"verified"}`；无效/过期/已用 `400`。
-- **`POST /auth/resend-verification`** `{email}` → 恒 `200 {"status":"ok"}`（IP 10 次/小时、邮箱 5 次/小时限流），不泄露账号存在性。
-- **`POST /auth/forgot-password`** `{email, turnstile_token}` → 恒 `200 {"status":"ok"}`，重置链接 `{origin}/reset-password?token=...`（1 小时有效）。
-- **`POST /auth/reset-password`** `{token, password}` → `200 {"status":"password_reset"}`，同时吊销该用户全部 session 并断开其 WebSocket。重置的是登录密码，不影响 E2EE 主口令与 VaultKey。
+- **注册**：启用邮件时 `POST /api/v1/auth/register` 返回 `201 {"status":"verification_required"}`（非错误码，不签发 session，客户端不得存 token），验证邮件链接为 `{origin}/verify-email?token=...`（24 小时有效）。未验证账号登录返回 `403 email_not_verified`（密码校验通过后才报）。
+- **`POST /api/v1/auth/verify-email`** `{token}` → `200 {"status":"verified"}`；无效/过期/已用 `400`。
+- **`POST /api/v1/auth/resend-verification`** `{email}` → 恒 `200 {"status":"ok"}`（IP 10 次/小时、邮箱 5 次/小时限流），不泄露账号存在性。
+- **`POST /api/v1/auth/forgot-password`** `{email, turnstile_token}` → 恒 `200 {"status":"ok"}`，重置链接 `{origin}/reset-password?token=...`（1 小时有效）。
+- **`POST /api/v1/auth/reset-password`** `{token, password}` → `200 {"status":"password_reset"}`，同时吊销该用户全部 session 并断开其 WebSocket。重置的是登录密码，不影响 E2EE 主口令与 VaultKey。
 - **refresh 重放标记**：检测到已轮换 refresh token 重放并吊销 session 时，该 session 的 `security_event` 置为 `refresh_replay_revoked`，`GET /auth/sessions` 返回该字段供客户端提示异常。
 
 ---
@@ -267,7 +273,7 @@
 ```
 > `recovery_wrapped_vault_key`/`recovery_wrap_nonce` 为可选字段：创建 Vault 时客户端用 Recovery Key 封装同一 VaultKey 后一并提交（两者同有或同无，分别解码 48/24 字节），丢主口令时凭 Recovery Key 解封。未提交时响应不含这两字段。
 
-**密钥轮换**：`PUT /api/v1/vaults/:vaultId/key-envelope`（仅 KMP 终端），请求体 `{expected_key_version, key_envelope}`，要求 `key_envelope.key_version == expected_key_version + 1`，服务端以 CAS 更新信封（`key_version` 不匹配返回 `409 conflict`），成功返回 `200` 与新信封。轮换场景：改主口令（同 VaultKey 换 MasterKey 重新封装）、VaultKey 泄露（生成新 VaultKey；存量密文块仍由旧 VaultKey 派生子密钥加密，客户端须双钥过渡：新写入用新钥、旧块解密保留旧钥直至重加密完成）。`key_version >= 2` 的封装必须使用 §1.3 的 AAD 绑定。
+**密钥轮换**：`PUT /api/v1/vaults/:vaultId/key-envelope`（仅 KMP 终端），请求体 `{expected_key_version, key_envelope}`，整信封替换：省略 recovery 字段即清除已存 recovery 信封，每次轮换必须 fresh-wrap 或逐字携带。要求 `key_envelope.key_version == expected_key_version + 1`，否则 `400 bad_request`；CAS 不匹配（当前版本 ≠ expected）返回 `409 conflict`。成功返回 `200` 与新信封。`POST /vaults` 服务端接受 `key_version` 1..1000 任意值，但因 `vault_id` 服务端分配、创建时算不出 AAD，协议创建序列固定为：POST v1 信封（含 recovery、空 AAD）→ GET 核验 recovery 落库逐字一致 → PUT CAS 升 v2（fresh AAD 封装）。轮换场景：改主口令（同 VaultKey 换 MasterKey 重新封装）、登记/更换 Recovery Key；真 VaultKey 更换与双钥过渡尚未实现。`key_version >= 2` 的 fresh 封装必须使用 §1.3 的 AAD 绑定（carried 例外见 §1.3）。
 
 **响应（`201 Created`）**：返回新建的 Vault 元数据对象（含 `id` 与 `created_at`）。
 
@@ -450,7 +456,7 @@
 ```
 > `op` 枚举为 `upsert` / `delete` / `restore`。`delete` 载荷为删除前文件快照（`encrypted_path`/`path_hash`/`encrypted_meta`/`ciphertext_bytes` 为删除前的值），`chunks` 固定为 `[]`，`deleted_at` 为删除变更时间。
 > `latest_cursor` 返回服务端真实最新游标：若客户端 `after_cursor` 大于它，说明游标超前（Vault 重建等分叉场景），客户端应做全量重同步。
-> changelog 每条带完整元数据快照，保留 180 天；超过保留窗口的条目被删除，`after_cursor` 落后于保留窗口的客户端收到 `410 cursor_expired`，必须全量重同步。版本被 purge（含自动保留清理与 `deleted_only`）后，对应 changelog 快照的 `encrypted_path`/`path_hash`/`encrypted_meta`/`chunks` 被擦除（返回空值），只保留 `file_id`/`op`/`revision`/`deleted_at` 供迟到客户端应用变更；被 coalesce 的版本快照保留到保留窗口过期。下载租约只对仍被现存版本引用、或仍在 120 秒宽限期内的待提交密文块发放；已 purge 且过宽限期的 hash 不能再租约保活。
+> changelog 每条带完整元数据快照，保留 180 天；超过保留窗口的条目被删除，`after_cursor` 落后于保留窗口的客户端收到 `410 cursor_expired`，必须全量重同步。版本被 purge（含自动保留清理与 `deleted_only`）后，对应 changelog 快照字段在库中置 SQL NULL，changes 响应中 `encrypted_path`/`path_hash`/`encrypted_meta`/`ciphertext_bytes`/`chunks` 均为 null（`chunks` 为 null 而非空数组），只保留 `file_id`/`op`/`revision`/`deleted_at` 供迟到客户端应用变更；被 coalesce 的版本快照保留到保留窗口过期。下载租约只对仍被现存版本引用、或仍在 120 秒宽限期内的待提交密文块发放；已 purge 且过宽限期的 hash 不能再租约保活。
 
 ---
 
@@ -633,7 +639,7 @@
 | `1000` | Vault 被删除，服务端主动关闭；或客户端主动关闭 | 不再为该 Vault 重连 |
 | `1008` | 协议违规：非法 JSON、未 hello 先发业务帧 | 修复客户端帧顺序后再重连 |
 | `4401` | 连接鉴权过期或 reauthenticate 失败（token 无效/异 session/异 device） | 调用 `/sync-token` 获取新令牌并重连；若同时 refresh 返回 `401 session_revoked`，停止重连并跳转登录页 |
-| 其他断连码 | 网络抖动 / 边缘节点轮换 | 按 `1s → 2s → 4s → 8s → 16s → 30s`（上限 30 秒，叠加 ±20% 随机抖动）指数退避重连 |
+| 其他断连码 | 网络抖动 / 边缘节点轮换 | 按 `1s → 2s → 4s → 8s → 16s → 30s` 指数退避重连，30 秒为抖动前上限，叠加 ±20% 随机抖动后实际最长约 36 秒 |
 
 ---
 

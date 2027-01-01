@@ -48,7 +48,7 @@ flowchart LR
 | **Web 看板前端** | Vite 6 + React 19 + TypeScript + Tailwind CSS | 构建产物输出至 Workers Static Assets 同域托管，静态页面请求免费且不计入每日 Worker 请求配额 |
 | **跨平台终端** | Kotlin Multiplatform + Compose Multiplatform 1.13+ + Material 3 | Android 与 Windows（Desktop JVM）共享业务状态机、加密层、网络层与 UI 组件 |
 | **终端网络与本地库** | Ktor Client（Android: OkHttp / Windows: CIO）+ `kotlinx.serialization` + Room KMP + Koin | 维护 1 条 WebSocket 连接与最多 4 路并发块传输队列，本地 Room KMP 持久化三方同步快照 |
-| **终端加密库** | `ionspin/kotlin-multiplatform-libsodium` | 统一提供 `Argon2id`、`HKDF-SHA256`、`XChaCha20-Poly1305`、`HMAC-SHA256`、`SHA-256` |
+| **终端加密库** | `ionspin/kotlin-multiplatform-libsodium` 等 | 提供 `Argon2id`、`XChaCha20-Poly1305`、`HMAC-SHA256`、`SHA-256`（子密钥派生为 HMAC 一轮 Expand-only，recovery KEK 为完整 HKDF） |
 
 ---
 
@@ -57,13 +57,13 @@ flowchart LR
 ### 3.1 密钥层级与派生规则
 
 1. **主口令与恢复密钥**：用户在 KMP 终端创建首个 Vault 时设置独立 E2EE 主口令，终端同时生成 256-bit 随机 Recovery Key（以 Base32 分组展示供用户离线备份）。服务端不具备重置或恢复 E2EE 密钥的能力。
-2. **MasterKey 派生**：终端使用 **Argon2id** 固定参数（`m_kib = 65536`、`t = 3`、`p = 1`、32 字节 CSPRNG `kdf_salt`）从主口令派生 32 字节 `MasterKey`。
-3. **VaultKey 封装**：每个 Vault 在终端本地生成独立的 32 字节 CSPRNG `VaultKey`，使用 `XChaCha20-Poly1305`（24 字节随机 `wrap_nonce`，密钥为 `MasterKey`）封装为 `wrapped_vault_key` 存入 D1；同时用 Recovery Key 封装同一 VaultKey 为 `recovery_wrapped_vault_key`（可选）。`key_version >= 2` 时封装 AAD 绑定 `vault_id || user_id || key_version`（见协议 §1.3），服务端调包/回滚信封会被发现。密钥轮换经 `PUT /vaults/:vaultId/key-envelope` 以 CAS 更新信封（`key_version` 递增），VaultKey 泄露时换新钥并双钥过渡重加密。新设备登录后拉取密钥信封并在本地输入主口令解封 `VaultKey`，AEAD Tag 校验失败即判定口令错误或信封被篡改。
+2. **MasterKey 派生**：终端使用 **Argon2id** 默认参数（`m_kib = 65536`、`t = 3`、`p = 1`、32 字节 CSPRNG `kdf_salt`）从主口令派生 32 字节 `MasterKey`；服务端接受范围更宽（m 16384..262144、t 2..5、p 1..4、m*t≤524288），客户端解封时按信封内参数执行并应做上限防护，三套范围不要混为一谈。
+3. **VaultKey 封装**：每个 Vault 在终端本地生成独立的 32 字节 CSPRNG `VaultKey`，使用 `XChaCha20-Poly1305`（24 字节随机 `wrap_nonce`，密钥为 `MasterKey`）封装为 `wrapped_vault_key` 存入 D1；同时用 Recovery Key 封装同一 VaultKey 为 `recovery_wrapped_vault_key`（可选）。`key_version >= 2` 时封装 AAD 绑定 `vault_id || user_id || key_version`（见协议 §1.3），跨 vault/user 调包会被发现；carried wrap 可保留旧版本 AAD（recovery 可为空 AAD），整信封回滚靠客户端本地 pin。信封轮换经 `PUT /vaults/:vaultId/key-envelope` 以 CAS 更新（`key_version` 为信封修订号、每次 +1，不换 VaultKey）；VaultKey 泄露时换新钥与双钥过渡**尚未实现**。新设备登录后拉取密钥信封并在本地输入主口令解封 `VaultKey`，AEAD Tag 校验失败即判定口令错误或信封被篡改。
 4. **子密钥隔离派生（HKDF-SHA256）**：终端从 `VaultKey` 派生三把专用子密钥：
-   - 完整 RFC 5869：`PRK = HKDF-Extract(salt = 32 字节全零, IKM = VaultKey)`，再 Expand。不得只做 Expand 以 VaultKey 直接作 PRK（libsodium 需调用 extract+expand 两步接口）。
-   - `ContentKey = HKDF-Expand(PRK, info = "sync.v1.content", len = 32)`：加密文件内容分块。
-   - `PathKey = HKDF-Expand(PRK, info = "sync.v1.path", len = 32)`：加密文件路径与文件扩展元数据。
-   - `PathMacKey = HKDF-Expand(PRK, info = "sync.v1.path_mac", len = 32)`：计算路径盲索引 `path_hash`。
+   - **HKDF-Expand-only（已部署线缆格式）**：不做 Extract、无 salt，`PRK := VaultKey`；输出 32 字节等于 HashLen，每把子密钥一轮 `HMAC-SHA256(PRK, info || 0x01)`。与 recovery KEK 的完整 HKDF 不同。
+   - `ContentKey`（info=`sync.v1.content`）：加密文件内容分块。
+   - `PathKey`（info=`sync.v1.path`）：加密文件路径与文件扩展元数据。
+   - `PathMacKey`（info=`sync.v1.path_mac`）：计算路径盲索引 `path_hash`。
 
 ### 3.2 分块加密、路径规范化与防篡改绑定
 
@@ -175,6 +175,8 @@ CREATE TABLE vaults (
   kdf_salt            TEXT NOT NULL,      -- base64url 32B 随机盐
   kdf_params_json     TEXT NOT NULL,      -- {"m_kib":65536,"t":3,"p":1}
   wrapped_vault_key   TEXT NOT NULL,      -- base64url 密文信封
+  recovery_wrapped_key TEXT,  -- 可空，与 recovery_wrap_nonce 同有同无
+  recovery_wrap_nonce TEXT,
   wrap_nonce          TEXT NOT NULL,      -- base64url 24B Nonce
   key_version         INTEGER NOT NULL DEFAULT 1,
   used_bytes          INTEGER NOT NULL DEFAULT 0, -- R2 实际密文总占用
