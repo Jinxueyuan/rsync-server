@@ -124,7 +124,7 @@
   "platform": "web"
 }
 ```
-> 约束：`email` 大小写不敏感（服务端统一小写存储与比对），已存在返回 `409 email_conflict`。`password` 最小长度 12 字符、最大 1024 字节，仅用于账号认证，服务端使用 Web Crypto `PBKDF2-SHA256`（600,000 次迭代，存量哈希在登录成功时透明升级）存储，绝不参与 E2EE 密钥派生。`device_id` 必须为 `dev_<ULID>`；`device_name` 去除首尾空白后长度 1..128；`platform` 仅允许 `android`、`windows`、`web`，为登录时自报字段：`web` 会话被禁止访问数据面只是 cookie 会话隔离（防 XSS/CSRF 借用已签发的 web 会话），不是客户端身份证明，持有账号凭据者声明 `windows` 即可获得数据面权限；`device_id` 同理为账号内自报标识。Turnstile：token 缺失/为空返回 `400 bad_request`，校验失败返回 `403 forbidden`，服务端 secret 未配置返回 `500 internal_error`。
+> 约束：`email` 大小写不敏感（服务端统一小写存储与比对），已存在返回 `409 email_conflict`。`password` 最小长度 12 字符、最大 1024 字节，仅用于账号认证，服务端使用 Web Crypto `PBKDF2-SHA256`（600,000 次迭代，按 Workers WebCrypto 上限以 100,000 次为一轮链式派生，存量哈希在登录成功时透明升级）存储，绝不参与 E2EE 密钥派生。`device_id` 必须为 `dev_<ULID>`；`device_name` 去除首尾空白后长度 1..128；`platform` 仅允许 `android`、`windows`、`web`，为登录时自报字段：`web` 会话被禁止访问数据面只是 cookie 会话隔离（防 XSS/CSRF 借用已签发的 web 会话），不是客户端身份证明，持有账号凭据者声明 `windows` 即可获得数据面权限；`device_id` 同理为账号内自报标识。Turnstile：token 缺失/为空返回 `400 bad_request`，校验失败返回 `403 forbidden`，服务端 secret 未配置返回 `500 internal_error`。
 
 **响应（`201 Created`）**：
 ```json

@@ -12,8 +12,10 @@ pub const REFRESH_TTL_SECONDS: i64 = 30 * 24 * 3600;
 /// which case it is indistinguishable from an immediate replay. Replays
 /// after the window still revoke the session.
 pub const REFRESH_REPLAY_GRACE_MS: i64 = 3_000;
-/// PBKDF2-HMAC-SHA256 iterations for password hashing. Stored hashes carry
-/// their own iteration count, so raising this only affects new hashes.
+/// PBKDF2-HMAC-SHA256 iterations for password hashing, chained in
+/// 100,000-iteration rounds (the Workers WebCrypto ceiling). Stored
+/// hashes carry their own iteration count, so raising this only
+/// affects new hashes.
 pub const PBKDF2_ITERATIONS: u32 = 600_000;
 
 /// Default account storage quota (10 GiB).

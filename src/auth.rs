@@ -60,7 +60,14 @@ pub fn jwt_secret(env: &Env) -> ApiResult<String> {
 // PBKDF2-SHA256 via Workers native Web Crypto API
 // ---------------------------------------------------------------------------
 
-async fn subtle_derive_bits(password: &str, salt: &[u8], iterations: u32) -> ApiResult<Vec<u8>> {
+/// One WebCrypto PBKDF2 call. The Workers runtime rejects iteration
+/// counts above 100,000 (local workerd does not enforce this, so the
+/// failure only appears in production); callers chain rounds instead.
+async fn subtle_derive_bits_once(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+) -> ApiResult<Vec<u8>> {
     use js_sys::futures::JsFuture;
     use js_sys::{Array, Function, Object, Reflect, Uint8Array};
     use wasm_bindgen::{JsCast, JsValue};
@@ -83,7 +90,7 @@ async fn subtle_derive_bits(password: &str, salt: &[u8], iterations: u32) -> Api
     Reflect::set(&key_alg, &"name".into(), &"PBKDF2".into()).map_err(map_js)?;
     let usages = Array::new();
     usages.push(&"deriveBits".into());
-    let key_data = JsValue::from(Uint8Array::from(password.as_bytes()));
+    let key_data = JsValue::from(Uint8Array::from(password));
     let promise = import_key
         .call5(
             &subtle,
@@ -121,6 +128,22 @@ async fn subtle_derive_bits(password: &str, salt: &[u8], iterations: u32) -> Api
     .map_err(map_js)?;
     let bytes = Uint8Array::new(&result);
     Ok(bytes.to_vec())
+}
+
+/// PBKDF2-HMAC-SHA256 with `iterations` total work, chained in rounds
+/// of at most 100,000 to stay under the Workers WebCrypto ceiling:
+/// round n+1 uses round n's output as its password, same salt.
+async fn subtle_derive_bits(password: &str, salt: &[u8], iterations: u32) -> ApiResult<Vec<u8>> {
+    let mut input = password.as_bytes().to_vec();
+    let mut remaining = iterations;
+    loop {
+        let round = remaining.min(100_000);
+        input = subtle_derive_bits_once(&input, salt, round).await?;
+        remaining -= round;
+        if remaining == 0 {
+            return Ok(input);
+        }
+    }
 }
 
 pub async fn hash_password(password: &str) -> ApiResult<String> {
