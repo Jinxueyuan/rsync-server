@@ -162,6 +162,8 @@ export function AuthPage({
               <button className="text-emerald-400 hover:underline" onClick={() => navigate('/register')}>没有账号？前往注册</button>
               <span className="mx-2 text-slate-600">·</span>
               <button className="text-emerald-400 hover:underline" onClick={() => navigate('/forgot-password')}>忘记密码</button>
+              <span className="mx-2 text-slate-600">·</span>
+              <button className="text-emerald-400 hover:underline" onClick={() => navigate('/resend-verification')}>重发验证邮件</button>
             </>
           ) : (
             <button className="text-emerald-400 hover:underline" onClick={() => navigate('/login')}>已有账号？前往登录</button>

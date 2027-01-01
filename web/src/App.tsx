@@ -13,6 +13,9 @@ const ResetPasswordPage = lazy(() =>
 const ForgotPasswordPage = lazy(() =>
   import('./pages/EmailPages').then((m) => ({ default: m.ForgotPasswordPage }))
 )
+const ResendVerificationPage = lazy(() =>
+  import('./pages/EmailPages').then((m) => ({ default: m.ResendVerificationPage }))
+)
 const SessionsPage = lazy(() =>
   import('./pages/SessionsPage').then((m) => ({ default: m.SessionsPage }))
 )
@@ -44,7 +47,7 @@ export default function App() {
   }, [navigate])
 
   useEffect(() => {
-    if (path === '/verify-email' || path === '/reset-password' || path === '/forgot-password') {
+    if (path === '/verify-email' || path === '/reset-password' || path === '/forgot-password' || path === '/resend-verification') {
       setAuthenticated(false)
       return
     }
@@ -78,12 +81,13 @@ export default function App() {
   if (authenticated === null) {
     return <div className="p-8 text-slate-400">正在验证会话…</div>
   }
-  if (path === '/verify-email' || path === '/reset-password' || path === '/forgot-password') {
+  if (path === '/verify-email' || path === '/reset-password' || path === '/forgot-password' || path === '/resend-verification') {
     return (
       <Suspense fallback={<div className="p-8 text-slate-400">加载中…</div>}>
         {path === '/verify-email' && <VerifyEmailPage navigate={navigate} />}
         {path === '/reset-password' && <ResetPasswordPage navigate={navigate} />}
         {path === '/forgot-password' && <ForgotPasswordPage navigate={navigate} />}
+        {path === '/resend-verification' && <ResendVerificationPage navigate={navigate} />}
       </Suspense>
     )
   }

@@ -164,3 +164,59 @@ export function ForgotPasswordPage({ navigate }: { navigate: (to: string) => voi
     </Shell>
   )
 }
+
+export function ResendVerificationPage({ navigate }: { navigate: (to: string) => void }) {
+  const [email, setEmail] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [sent, setSent] = useState(false)
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    try {
+      await api('/auth/resend-verification', {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      }, false).catch(() => undefined)
+      setSent(true)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <Shell title="重发验证邮件">
+      {sent ? (
+        <>
+          <p className="text-sm text-emerald-300">
+            如果该邮箱已注册且尚未验证，验证链接已发送，请查收邮件（24 小时内有效，留意垃圾邮件箱）。
+          </p>
+          <button
+            className="w-full rounded-lg bg-emerald-400 py-2 font-semibold text-slate-950 hover:bg-emerald-300"
+            onClick={() => navigate('/login')}
+          >
+            返回登录
+          </button>
+        </>
+      ) : (
+        <form className="space-y-4" onSubmit={submit}>
+          <div>
+            <label className="text-xs text-slate-400">邮箱</label>
+            <input
+              className="mt-1 w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm outline-none focus:border-emerald-400"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              type="email"
+              autoComplete="email"
+              required
+            />
+          </div>
+          <button
+            disabled={busy}
+            className="w-full rounded-lg bg-emerald-400 py-2 font-semibold text-slate-950 hover:bg-emerald-300 disabled:opacity-50"
+          >
+            {busy ? '请稍候…' : '发送验证邮件'}
+          </button>
+        </form>
+      )}
+    </Shell>
+  )
+}
