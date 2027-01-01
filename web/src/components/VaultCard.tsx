@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ApiError, api, formatBytes, formatTime, VaultDto } from '../api'
 
 export function VaultCard({
@@ -24,6 +24,19 @@ export function VaultCard({
     }
   }, [vault.retention_days, vault.max_versions, policyDirty])
   const [purgeStatus, setPurgeStatus] = useState<string | null>(null)
+  const pollTimerRef = useRef<number | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current)
+        pollTimerRef.current = null
+      }
+    }
+  }, [])
 
   const total = Math.max(1, vault.used_bytes)
   const currentPct = (vault.current_bytes / total) * 100
@@ -63,13 +76,30 @@ export function VaultCard({
         body: JSON.stringify({ mode: 'all_history', dry_run: false }),
       })
       setNotice(`已调度清理 ${resp.deleted_versions} 个历史版本，预计释放 ${formatBytes(resp.reclaimable_bytes)}`)
-      const poll = async () => {
-        const status = await api<{ pending_orphan_blobs: number; reclaiming_bytes: number; status: string }>(`/vaults/${vault.id}/history/purge-status`)
-        setPurgeStatus(`GC ${status.status} · 待回收块 ${status.pending_orphan_blobs} · ${formatBytes(status.reclaiming_bytes)}`)
-        if (status.status === 'running') window.setTimeout(poll, 3000)
-        else await onChanged()
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current)
+        pollTimerRef.current = null
       }
-      window.setTimeout(poll, 1000)
+      const poll = async () => {
+        if (!mountedRef.current) return
+        try {
+          const status = await api<{ pending_orphan_blobs: number; reclaiming_bytes: number; status: string }>(`/vaults/${vault.id}/history/purge-status`)
+          if (!mountedRef.current) return
+          setPurgeStatus(`GC ${status.status} · 待回收块 ${status.pending_orphan_blobs} · ${formatBytes(status.reclaiming_bytes)}`)
+          if (status.status === 'running') {
+            pollTimerRef.current = window.setTimeout(poll, 3000)
+          } else {
+            pollTimerRef.current = null
+            await onChanged()
+          }
+        } catch (e) {
+          pollTimerRef.current = null
+          if (mountedRef.current) {
+            setPurgeStatus(`GC 状态查询失败：${(e as ApiError).message}`)
+          }
+        }
+      }
+      pollTimerRef.current = window.setTimeout(poll, 1000)
     } catch (e) {
       setNotice(`清理失败：${(e as ApiError).message}`)
     } finally {

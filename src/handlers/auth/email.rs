@@ -117,6 +117,15 @@ async fn issue_email_token(
         ],
     )
     .await?;
+    if let Err(e) = db_run(
+        db,
+        "DELETE FROM email_tokens WHERE expires_at < ?1",
+        &[ji(now - EMAIL_TOKEN_CLEANUP_GRACE_MS)],
+    )
+    .await
+    {
+        console_error!("email_tokens cleanup failed: {e:?}");
+    }
     Ok(token)
 }
 

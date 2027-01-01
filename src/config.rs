@@ -47,6 +47,11 @@ pub const COMMIT_IDEMPOTENCY_TTL_MS: i64 = 600_000;
 pub const STEP_UP_MAX_AGE_SECONDS: i64 = 600;
 /// Minimum length for ADMIN_TOKEN when configured.
 pub const ADMIN_TOKEN_MIN_LEN: usize = 32;
+/// Retention window for rotated refresh-token hashes in D1 (60 days, double
+/// the 30-day session TTL so replay detection covers the full session life).
+pub const REFRESH_HISTORY_RETENTION_MS: i64 = 60 * 86_400_000;
+/// Grace period after expiry before pruning consumed/expired email tokens.
+pub const EMAIL_TOKEN_CLEANUP_GRACE_MS: i64 = 7 * 86_400_000;
 /// Blobs deleted per GC alarm batch.
 pub const GC_BATCH_LIMIT: i64 = 100;
 /// A GC claim older than this is assumed abandoned (DO evicted mid-delete)

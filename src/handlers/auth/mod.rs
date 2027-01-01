@@ -486,6 +486,18 @@ pub(super) async fn refresh(mut req: Request, env: &Env) -> ApiResult<Response> 
         ));
     }
 
+    // Opportunistically prune history rows well past the 30-day session
+    // lifetime so the table does not grow without bound.
+    if let Err(e) = db_run(
+        &db,
+        "DELETE FROM refresh_token_history WHERE rotated_at < ?1",
+        &[ji(now - REFRESH_HISTORY_RETENTION_MS)],
+    )
+    .await
+    {
+        console_error!("refresh_token_history cleanup failed: {e:?}");
+    }
+
     let secret = jwt_secret(env)?;
     let claims = Claims {
         sub: session.user_id.clone(),
