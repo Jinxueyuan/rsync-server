@@ -87,6 +87,12 @@ export function AuthPage({
   const [turnstile, setTurnstile] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [registrationEnabled, setRegistrationEnabled] = useState(true)
+  useEffect(() => {
+    api<{ registration_enabled?: boolean }>('/config', undefined, false)
+      .then((c) => setRegistrationEnabled(c?.registration_enabled !== false))
+      .catch(() => undefined)
+  }, [])
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -124,6 +130,9 @@ export function AuthPage({
       <div className="w-full max-w-md rounded-2xl bg-slate-900/80 border border-slate-800 p-8 shadow-xl">
         <h1 className="text-3xl font-bold text-emerald-400">rsync</h1>
         <p className="mt-1 text-sm text-slate-400">零知识端到端加密 · Web 容量看板</p>
+        {mode === 'register' && !registrationEnabled ? (
+          <p className="mt-6 text-sm text-slate-400">本站已关闭注册。</p>
+        ) : (
         <form className="mt-6 space-y-4" onSubmit={submit}>
           <div>
             <label className="text-xs text-slate-400">邮箱</label>
@@ -156,11 +165,16 @@ export function AuthPage({
             {busy ? '请稍候…' : mode === 'login' ? '登录' : '注册'}
           </button>
         </form>
+        )}
         <div className="mt-4 text-center text-sm text-slate-400">
           {mode === 'login' ? (
             <>
-              <button className="text-emerald-400 hover:underline" onClick={() => navigate('/register')}>没有账号？前往注册</button>
-              <span className="mx-2 text-slate-600">·</span>
+              {registrationEnabled && (
+                <>
+                  <button className="text-emerald-400 hover:underline" onClick={() => navigate('/register')}>没有账号？前往注册</button>
+                  <span className="mx-2 text-slate-600">·</span>
+                </>
+              )}
               <button className="text-emerald-400 hover:underline" onClick={() => navigate('/forgot-password')}>忘记密码</button>
               <span className="mx-2 text-slate-600">·</span>
               <button className="text-emerald-400 hover:underline" onClick={() => navigate('/resend-verification')}>重发验证邮件</button>
