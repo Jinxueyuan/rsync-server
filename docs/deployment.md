@@ -44,13 +44,16 @@ native clients can fetch it from `GET /api/v1/config` at runtime.
 > overrides the production secret on deploy. The worker fails closed when
 > `JWT_SECRET` is missing/short or `TURNSTILE_SECRET` is unset.
 
-Optional email verification / password reset (Resend): without it,
-registration works immediately and no mail is sent. To enable:
+Optional email verification / password reset (Resend or Brevo):
+without it, registration works immediately and no mail is sent. To
+enable, verify your sending domain with one provider and set its key
+(if both keys are set, Resend is used). Brevo accepts free public
+domains (e.g. dpdns.org subdomains) that Resend rejects:
 
 ```bash
-wrangler secret put RESEND_API_KEY
+wrangler secret put RESEND_API_KEY   # or: wrangler secret put BREVO_API_KEY
 # and set EMAIL_FROM in wrangler.jsonc vars, e.g. "rsync <noreply@example.com>"
-# (the domain must be verified in Resend)
+# (the sender domain must be verified with the provider)
 ```
 
 With email enabled, registration returns `verification_required` and the
@@ -87,7 +90,8 @@ the Turnstile widget.
 | `JWT_SECRET` | secret | yes | HS256 signing key, ≥32 chars. Rotating it invalidates all access/sync tokens (sessions survive via refresh). |
 | `TURNSTILE_SECRET` | secret | yes | Turnstile secret key. |
 | `TURNSTILE_SITE_KEY` | var | required for native clients | Public site key served by `GET /api/v1/config`; without it native clients cannot render the Turnstile widget. |
-| `RESEND_API_KEY` | secret | optional | Enables email verification + password reset (with `EMAIL_FROM`). |
+| `RESEND_API_KEY` | secret | optional | Enables email verification + password reset via Resend (with `EMAIL_FROM`). Takes precedence over Brevo. |
+| `BREVO_API_KEY` | secret | optional | Enables email verification + password reset via Brevo (with `EMAIL_FROM`). Accepts free public domains Resend rejects. |
 | `EMAIL_FROM` | var | optional | Sender for verification/reset mail. |
 | `SYNC_TOKEN_TTL_SECONDS` | var | no (120) | WebSocket sync-token lifetime, clamped 30..3600. |
 | `SOCKET_AUTH_SECONDS` | var | no (900) | WebSocket re-authentication interval, clamped 60..86400. |
@@ -153,5 +157,5 @@ zip plus a `.sha256` checksum file; verify before deploying.
   on the widget, or site/secret keys come from different widgets.
 - **Clients cannot render Turnstile**: set the `TURNSTILE_SITE_KEY`
   var and check `GET /api/v1/config` returns it.
-- **Verification emails never arrive**: `RESEND_API_KEY`/`EMAIL_FROM`
-  unset, or the sender domain is not verified in Resend.
+- **Verification emails never arrive**: provider key/`EMAIL_FROM`
+  unset, or the sender domain is not verified with the provider.
