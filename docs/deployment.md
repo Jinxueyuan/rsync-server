@@ -70,8 +70,10 @@ wrangler deploy
 
 The dashboard is built into `public/` and served as Workers Static Assets
 with SPA fallback; `/api/*` always runs the worker first. Building the
-dashboard without `VITE_TURNSTILE_SITE_KEY` produces a login page that
-shows an explicit configuration error in production — always set it.
+dashboard with `VITE_TURNSTILE_SITE_KEY` embeds the site key at build
+time; if omitted, the dashboard falls back to fetching
+`turnstile_site_key` from `GET /api/v1/config` at runtime (so setting
+the `TURNSTILE_SITE_KEY` Worker var keeps login working).
 
 ## 5. Domain
 
@@ -93,6 +95,7 @@ the Turnstile widget.
 | `RESEND_API_KEY` | secret | optional | Enables email verification + password reset via Resend (with `EMAIL_FROM`). Takes precedence over Brevo. |
 | `BREVO_API_KEY` | secret | optional | Enables email verification + password reset via Brevo (with `EMAIL_FROM`). Accepts free public domains Resend rejects. |
 | `EMAIL_FROM` | var | optional | Sender for verification/reset mail. |
+| `PUBLIC_BASE_URL` | var | optional | Canonical public origin (e.g. `https://sync.example.com`) used to build verification and password-reset email links instead of the incoming request `Host` header. Recommended whenever a custom domain is bound. |
 | `ALLOW_REGISTRATION` | var | optional | `false` closes sign-ups (existing accounts still log in). Default open. |
 | `ALLOWED_EMAILS` | var | optional | Comma-separated allowlist: only these addresses may register, and they skip email verification. Unset = no restriction. |
 | `SYNC_TOKEN_TTL_SECONDS` | var | no (120) | WebSocket sync-token lifetime, clamped 30..3600. |
@@ -115,9 +118,11 @@ Set the `ADMIN_TOKEN` secret to enable deployer-only endpoints
 - `GET /api/v1/admin/users` — accounts with quota and usage.
 - `PATCH /api/v1/admin/users/:userId` — `{quota_bytes, disabled}`;
   disabling revokes all sessions and blocks login/refresh.
-- `GET /api/v1/admin/export` — full D1 metadata dump as JSON
-  (includes password hashes and wrapped key envelopes; store it like a
-  secret). Ciphertext blobs live in R2 and are not included.
+- `GET /api/v1/admin/export?after_user_id=<usr_...>&limit=1..500` —
+  paginated D1 metadata dump as JSON (default `limit=100`; returns
+  `has_more`, `next_after_user_id`, `users`, `vaults`, `sessions`).
+  Includes password hashes and wrapped key envelopes; store it like a
+  secret. Ciphertext blobs live in R2 and are not included.
 
 `GET /api/v1/health` (no auth) returns `{status, db, version}` for
 uptime monitoring.
@@ -151,8 +156,9 @@ zip plus a `.sha256` checksum file; verify before deploying.
 
 ## Troubleshooting
 
-- **Login page says Turnstile is not configured**: the dashboard was
-  built without `VITE_TURNSTILE_SITE_KEY`; rebuild with it.
+- **Login page says Turnstile is not configured**: neither
+  `VITE_TURNSTILE_SITE_KEY` (build-time) nor the `TURNSTILE_SITE_KEY`
+  Worker var (runtime `/api/v1/config` fallback) is set.
 - **Register/login returns 500**: check `JWT_SECRET` (≥32 chars) and
   `TURNSTILE_SECRET` are set as secrets, not vars.
 - **Turnstile verification always fails**: the hostname is not listed

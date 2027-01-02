@@ -39,7 +39,7 @@ wrangler deploy
 All endpoints are mounted under `/api/v1`:
 
 - **Config**: `GET /config` (public Turnstile site key, email-verification flag)
-- **Auth**: `POST /auth/register`, `POST /auth/login`, `POST /auth/refresh` (rotation + reuse detection), `POST /auth/logout`, `GET /auth/sessions`, `DELETE /auth/sessions/:id`, email verification and password reset endpoints
+- **Auth**: `POST /auth/register`, `POST /auth/login`, `POST /auth/refresh` (rotation + reuse detection), `POST /auth/step-up`, `POST /auth/logout`, `GET /auth/sessions`, `DELETE /auth/sessions/:id`, email verification and password reset endpoints
 - **Vaults / dashboard**: `GET /dashboard/vaults`, `POST /vaults`, `GET|PUT /vaults/:id/key-envelope`, `PATCH /vaults/:id`, `DELETE /vaults/:id`, `POST /vaults/:id/sync-token`
 - **Blobs**: `POST /vaults/:id/blobs/missing`, `PUT /vaults/:id/blobs/:sha256`, `GET /vaults/:id/blobs/:sha256`
 - **Sync**: `POST /vaults/:id/commits`, `GET /vaults/:id/changes`
