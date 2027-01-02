@@ -858,4 +858,25 @@ mod tests {
         bad.kdf_algorithm = "pbkdf2".into();
         assert!(validate_key_envelope(&bad).is_err());
     }
+
+    #[test]
+    fn key_envelope_recovery_pair_validation() {
+        let mut ok = envelope();
+        ok.recovery_wrapped_vault_key = Some(crate::util::b64u_encode(&[5u8; 48]));
+        ok.recovery_wrap_nonce = Some(crate::util::b64u_encode(&[6u8; 24]));
+        assert!(validate_key_envelope(&ok).is_ok());
+
+        let mut half_key = envelope();
+        half_key.recovery_wrapped_vault_key = Some(crate::util::b64u_encode(&[5u8; 48]));
+        assert!(validate_key_envelope(&half_key).is_err());
+
+        let mut half_nonce = envelope();
+        half_nonce.recovery_wrap_nonce = Some(crate::util::b64u_encode(&[6u8; 24]));
+        assert!(validate_key_envelope(&half_nonce).is_err());
+
+        let mut wrong_len = envelope();
+        wrong_len.recovery_wrapped_vault_key = Some(crate::util::b64u_encode(&[5u8; 32]));
+        wrong_len.recovery_wrap_nonce = Some(crate::util::b64u_encode(&[6u8; 24]));
+        assert!(validate_key_envelope(&wrong_len).is_err());
+    }
 }

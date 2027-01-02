@@ -869,4 +869,89 @@ mod tests {
         assert_eq!(counts.len(), 3);
         assert!(chunk_counts(&[]).is_empty());
     }
+
+    #[test]
+    fn validate_upsert_enforces_chunk_and_metadata_caps() {
+        let valid_hash = sha256_hex(b"chunk-0");
+        let valid_path_hash = sha256_hex(b"docs/test.md");
+        let base = CommitMutation {
+            op: "upsert".into(),
+            file_id: new_id("fil"),
+            base_revision: 0,
+            encrypted_path: Some(b64u_encode(b"encrypted-path")),
+            path_hash: Some(valid_path_hash),
+            encrypted_meta: Some(b64u_encode(b"encrypted-meta")),
+            ciphertext_bytes: Some(128),
+            chunks: Some(vec![valid_hash.clone()]),
+        };
+        assert!(validate_upsert(&base).is_ok());
+
+        // Exact MAX_CHUNKS_PER_MUTATION boundary is accepted.
+        let mut at_cap = CommitMutation {
+            op: base.op.clone(),
+            file_id: base.file_id.clone(),
+            base_revision: base.base_revision,
+            encrypted_path: base.encrypted_path.clone(),
+            path_hash: base.path_hash.clone(),
+            encrypted_meta: base.encrypted_meta.clone(),
+            ciphertext_bytes: base.ciphertext_bytes,
+            chunks: Some(vec![valid_hash.clone(); MAX_CHUNKS_PER_MUTATION]),
+        };
+        assert!(validate_upsert(&at_cap).is_ok());
+
+        // Exceeding MAX_CHUNKS_PER_MUTATION (H-2) is rejected with 400.
+        at_cap.chunks = Some(vec![valid_hash.clone(); MAX_CHUNKS_PER_MUTATION + 1]);
+        let err = validate_upsert(&at_cap).err().unwrap();
+        assert_eq!(err.status, 400);
+
+        // Negative ciphertext_bytes or exceeding chunk capacity is rejected.
+        let neg = CommitMutation {
+            op: base.op.clone(),
+            file_id: base.file_id.clone(),
+            base_revision: base.base_revision,
+            encrypted_path: base.encrypted_path.clone(),
+            path_hash: base.path_hash.clone(),
+            encrypted_meta: base.encrypted_meta.clone(),
+            ciphertext_bytes: Some(-1),
+            chunks: Some(vec![valid_hash.clone()]),
+        };
+        assert_eq!(validate_upsert(&neg).err().unwrap().status, 400);
+
+        let over_cap = CommitMutation {
+            op: base.op.clone(),
+            file_id: base.file_id.clone(),
+            base_revision: base.base_revision,
+            encrypted_path: base.encrypted_path.clone(),
+            path_hash: base.path_hash.clone(),
+            encrypted_meta: base.encrypted_meta.clone(),
+            ciphertext_bytes: Some(MAX_CHUNK_BYTES as i64 + 1),
+            chunks: Some(vec![valid_hash]),
+        };
+        assert_eq!(validate_upsert(&over_cap).err().unwrap().status, 400);
+
+        // Oversized encrypted_path / encrypted_meta are rejected.
+        let big_path = CommitMutation {
+            op: base.op.clone(),
+            file_id: base.file_id.clone(),
+            base_revision: base.base_revision,
+            encrypted_path: Some("a".repeat(MAX_ENCRYPTED_PATH_LEN + 1)),
+            path_hash: base.path_hash.clone(),
+            encrypted_meta: base.encrypted_meta.clone(),
+            ciphertext_bytes: base.ciphertext_bytes,
+            chunks: base.chunks.clone(),
+        };
+        assert_eq!(validate_upsert(&big_path).err().unwrap().status, 400);
+
+        let big_meta = CommitMutation {
+            op: base.op.clone(),
+            file_id: base.file_id.clone(),
+            base_revision: base.base_revision,
+            encrypted_path: base.encrypted_path.clone(),
+            path_hash: base.path_hash.clone(),
+            encrypted_meta: Some("a".repeat(MAX_ENCRYPTED_META_LEN + 1)),
+            ciphertext_bytes: base.ciphertext_bytes,
+            chunks: base.chunks,
+        };
+        assert_eq!(validate_upsert(&big_meta).err().unwrap().status, 400);
+    }
 }

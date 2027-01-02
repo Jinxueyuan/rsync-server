@@ -600,4 +600,50 @@ mod tests {
         assert_eq!(urlencode("a b&c=d"), "a%20b%26c%3Dd");
         assert_eq!(urlencode("safe-_.~09azAZ"), "safe-_.~09azAZ");
     }
+
+    #[test]
+    fn jwt_step_up_at_claim_roundtrips() {
+        let secret = "test-secret-at-least-32-characters-long";
+        let exp = now_ms() / 1000 + 900;
+
+        let with_step_up = claims(exp);
+        let tok1 = sign_jwt(secret, &with_step_up).unwrap();
+        let v1 = verify_jwt(&tok1, secret, "access").unwrap();
+        assert_eq!(v1.step_up_at, Some(exp - 900));
+
+        let mut without_step_up = claims(exp);
+        without_step_up.step_up_at = None;
+        let tok2 = sign_jwt(secret, &without_step_up).unwrap();
+        let v2 = verify_jwt(&tok2, secret, "access").unwrap();
+        assert_eq!(v2.step_up_at, None);
+    }
+
+    #[test]
+    fn require_step_up_enforces_fresh_password_verification() {
+        let now_s = 1_800_000_000i64;
+        let make_auth = |step_up_at| AuthContext {
+            user_id: "usr_test".into(),
+            session_id: "ses_test".into(),
+            device_id: "dev_test".into(),
+            platform: "windows".into(),
+            quota_bytes: 1024,
+            iat: now_s - 5,
+            step_up_at,
+        };
+
+        let fresh = make_auth(Some(now_s - 10));
+        assert!(require_step_up(&fresh, now_s, "need step-up").is_ok());
+
+        let boundary = make_auth(Some(now_s - crate::config::STEP_UP_MAX_AGE_SECONDS));
+        assert!(require_step_up(&boundary, now_s, "need step-up").is_ok());
+
+        let expired = make_auth(Some(now_s - crate::config::STEP_UP_MAX_AGE_SECONDS - 1));
+        let stale = require_step_up(&expired, now_s, "need step-up").unwrap_err();
+        assert_eq!(stale.status, 403);
+        assert_eq!(stale.code, "step_up_required");
+
+        let refreshed = require_step_up(&make_auth(None), now_s, "need step-up").unwrap_err();
+        assert_eq!(refreshed.status, 403);
+        assert_eq!(refreshed.code, "step_up_required");
+    }
 }

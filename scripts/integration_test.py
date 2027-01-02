@@ -185,6 +185,50 @@ def main():
            and "recovery_wrap_nonce" in body["key_envelope"],
            "rotated envelope with recovery fields retrieved")
 
+    # Regression (M-2): refreshed access tokens carry no step_up_at and must be
+    # rejected with 403 step_up_required on destructive/key-rotation endpoints;
+    # /auth/step-up re-verifies password, and clearing an existing recovery
+    # envelope requires explicit allow_clear_recovery=True.
+    step_dev = "dev_" + ulid()
+    status, step_login, _ = request("POST", "/auth/login", {**reg, "device_id": step_dev, "device_name": "StepUp Device"})
+    expect(status == 200, "login for step-up regression test")
+    status, step_refreshed, _ = request("POST", "/auth/refresh", {"refresh_token": step_login["refresh_token"]})
+    expect(status == 200, "refresh for step-up regression test")
+    no_step_access = step_refreshed["access_token"]
+
+    v3_without_recovery = {**envelope, "key_version": 3, "wrapped_vault_key": b64u(os.urandom(48))}
+    status, body, _ = request("PUT", f"/vaults/{vid}/key-envelope",
+        {"expected_key_version": 2, "key_envelope": v3_without_recovery}, token=no_step_access)
+    expect(status == 403 and body["error"]["code"] == "step_up_required",
+           "refreshed token rejected on key-envelope rotation without step-up")
+    status, body, _ = request("POST", f"/vaults/{vid}/history/purge",
+        {"mode": "all_history", "dry_run": True}, token=no_step_access)
+    expect(status == 403 and body["error"]["code"] == "step_up_required",
+           "refreshed token rejected on history/purge without step-up")
+    status, body, _ = request("DELETE", f"/vaults/{vid}", token=no_step_access)
+    expect(status == 403 and body["error"]["code"] == "step_up_required",
+           "refreshed token rejected on vault delete without step-up")
+
+    status, body, _ = request("POST", "/auth/step-up", {"password": "wrong-password-123"}, token=no_step_access)
+    expect(status == 401, "step-up rejects wrong password")
+    status, stepped, _ = request("POST", "/auth/step-up", {"password": reg["password"]}, token=no_step_access)
+    expect(status == 200 and stepped["access_token"] and stepped["step_up_expires_in"] > 0,
+           "step-up mints fresh step-up access token")
+    stepped_access = stepped["access_token"]
+
+    status, body, _ = request("PUT", f"/vaults/{vid}/key-envelope",
+        {"expected_key_version": 2, "key_envelope": v3_without_recovery}, token=stepped_access)
+    expect(status == 400 and body["error"]["code"] == "bad_request",
+           "clearing recovery envelope without allow_clear_recovery rejected 400")
+    status, body, _ = request("PUT", f"/vaults/{vid}/key-envelope",
+        {"expected_key_version": 2, "key_envelope": v3_without_recovery, "allow_clear_recovery": True},
+        token=stepped_access)
+    expect(status == 200 and body["key_envelope"]["key_version"] == 3
+           and body["key_envelope"].get("recovery_wrapped_vault_key") is None,
+           "clearing recovery envelope succeeds with allow_clear_recovery=True")
+    status, _, _ = request("POST", "/auth/logout", {}, token=stepped_access)
+    expect(status == 204, "step-up test session logged out")
+
     # Email flows without Resend configured: generic responses only.
     status, body, _ = request("POST", "/auth/forgot-password",
         {"email": reg["email"], "turnstile_token": "dev"})
@@ -248,6 +292,46 @@ def main():
         "mutations": [{**mutation, "file_id": "fil_" + ulid(), "chunks": [missing_hash]}],
     }, token=access)
     expect(status == 409 and body["error"]["code"] == "missing_blobs" and body["error"]["details"]["missing"] == [missing_hash], "commit rejects missing blobs")
+
+    # Regression (H-2): commit exceeding MAX_CHUNKS_PER_MUTATION (8192) is rejected.
+    status, body, _ = request("POST", f"/vaults/{vid}/commits", {
+        "device_id": device_id,
+        "mutations": [{
+            **mutation,
+            "file_id": "fil_" + ulid(),
+            "path_hash": sha256_hex(b"docs/too-many-chunks.md"),
+            "ciphertext_bytes": len(blob) * 8193,
+            "chunks": [blob_hash] * 8193,
+        }],
+    }, token=access)
+    expect(status == 400 and body["error"]["code"] == "bad_request",
+           "commit exceeding 8192 chunks rejected with 400")
+
+    # Regression (L-3): ciphertext_bytes must match exact sum of referenced blob sizes.
+    status, body, _ = request("POST", f"/vaults/{vid}/commits", {
+        "device_id": device_id,
+        "mutations": [{
+            **mutation,
+            "file_id": "fil_" + ulid(),
+            "path_hash": sha256_hex(b"docs/bad-size-1.md"),
+            "ciphertext_bytes": len(blob) + 1,
+            "chunks": [blob_hash],
+        }],
+    }, token=access)
+    expect(status == 400 and body["error"]["code"] == "bad_request",
+           "commit with mismatched ciphertext_bytes rejected with 400")
+    status, body, _ = request("POST", f"/vaults/{vid}/commits", {
+        "device_id": device_id,
+        "mutations": [{
+            **mutation,
+            "file_id": "fil_" + ulid(),
+            "path_hash": sha256_hex(b"docs/bad-size-dup.md"),
+            "ciphertext_bytes": len(blob),
+            "chunks": [blob_hash, blob_hash],
+        }],
+    }, token=access)
+    expect(status == 400 and body["error"]["code"] == "bad_request",
+           "commit with duplicate chunk size mismatch rejected with 400")
 
     status, commit, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": device_id, "mutations": [mutation]}, token=access)
     expect(status == 200 and commit["results"][0]["revision"] == 1 and commit["cursor"] >= 1, "commit creates revision 1")
@@ -438,6 +522,91 @@ def main():
     )
     expect(status == 400, "blank idempotency_key rejected with 400")
 
+    # Regression (L-2): reusing an idempotency_key with different mutations returns 409 conflict.
+    diff_idem_payload = {
+        "device_id": device_id,
+        "idempotency_key": idem_key,
+        "mutations": [
+            {
+                **mutation,
+                "file_id": idem_file,
+                "base_revision": 0,
+                "path_hash": sha256_hex(b"docs/idempotent-different.md"),
+                "encrypted_path": b64u(b"encrypted-idempotent-different-path"),
+            }
+        ],
+    }
+    status, body, _ = request("POST", f"/vaults/{vid}/commits", diff_idem_payload, token=access)
+    expect(status == 409 and body["error"]["code"] == "conflict",
+           "idempotency_key reused with different mutations rejected 409")
+
+    # Regression (L-2): deleting an already-deleted file returns 409 conflict,
+    # and file_history purge preserves the last content version of a deleted file.
+    dup_del_file = "fil_" + ulid()
+    status, dup_create, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": device_id, "mutations": [
+        {**mutation, "file_id": dup_del_file, "base_revision": 0,
+         "path_hash": sha256_hex(b"docs/dup-delete.md"),
+         "encrypted_path": b64u(b"encrypted-dup-delete-path")}
+    ]}, token=access)
+    expect(status == 200, "create file for duplicate-delete and purge-protection test")
+    dup_del_v1 = dup_create["results"][0]["version_id"]
+    status, _, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": device_id, "mutations": [
+        {"op": "delete", "file_id": dup_del_file, "base_revision": 1}
+    ]}, token=access)
+    expect(status == 200, "initial delete succeeds")
+    status, body, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": device_id, "mutations": [
+        {"op": "delete", "file_id": dup_del_file, "base_revision": 2}
+    ]}, token=access)
+    expect(status == 409 and body["error"]["code"] == "conflict",
+           "duplicate delete on already-deleted file rejected 409")
+
+    status, body, _ = request("POST", f"/vaults/{vid}/history/purge", {
+        "mode": "file_history", "file_id": dup_del_file, "version_ids": [dup_del_v1], "dry_run": True
+    }, token=access)
+    expect(status == 200 and body["deleted_versions"] == 0,
+           "file_history purge dry_run protects last content version of deleted file")
+    status, body, _ = request("POST", f"/vaults/{vid}/history/purge", {
+        "mode": "file_history", "file_id": dup_del_file, "version_ids": [dup_del_v1], "dry_run": False
+    }, token=access)
+    expect(status == 202 and body["deleted_versions"] == 0,
+           "file_history purge real protects last content version of deleted file")
+    status, deleted_after, _ = request("GET", f"/vaults/{vid}/deleted", token=access)
+    expect(status == 200 and any(
+        i["file_id"] == dup_del_file and i["last_content_version_id"] == dup_del_v1
+        for i in deleted_after["items"]
+    ), "deleted file remains restorable after file_history purge")
+    status, restored_dup, _ = request("POST", f"/vaults/{vid}/files/{dup_del_file}/restore", {
+        "target_version_id": dup_del_v1, "expected_revision": 2, "device_id": device_id
+    }, token=access)
+    expect(status == 200 and restored_dup["new_revision"] == 3,
+           "deleted file restores cleanly after file_history purge protection")
+
+    # Regression (L-2): same-device coalescing within 5 minutes scrubs
+    # snapshot columns on the superseded changelog row.
+    coal_file = "fil_" + ulid()
+    coal_path = sha256_hex(b"docs/coalesce.md")
+    status, coal_c1, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": device_id, "mutations": [
+        {**mutation, "file_id": coal_file, "base_revision": 0,
+         "path_hash": coal_path, "encrypted_path": b64u(b"encrypted-coalesce-v1")}
+    ]}, token=access)
+    expect(status == 200, "coalescing v1 commit succeeds")
+    coal_v1 = coal_c1["results"][0]["version_id"]
+    coal_start_cursor = coal_c1["cursor"] - 1
+    status, coal_c2, _ = request("POST", f"/vaults/{vid}/commits", {"device_id": device_id, "mutations": [
+        {**mutation, "file_id": coal_file, "base_revision": 1,
+         "path_hash": coal_path, "encrypted_path": b64u(b"encrypted-coalesce-v2")}
+    ]}, token=access)
+    expect(status == 200, "coalescing v2 commit succeeds")
+    coal_v2 = coal_c2["results"][0]["version_id"]
+    status, coal_changes, _ = request("GET", f"/vaults/{vid}/changes?after_cursor={coal_start_cursor}&limit=50", token=access)
+    coal_rows = {c["version_id"]: c for c in coal_changes["changes"] if c["file_id"] == coal_file}
+    expect(status == 200 and coal_v1 in coal_rows and coal_v2 in coal_rows,
+           "coalesced changelog rows present")
+    expect(coal_rows[coal_v1]["encrypted_path"] is None and coal_rows[coal_v1]["chunks"] is None,
+           "coalesced v1 changelog snapshot scrubbed")
+    expect(coal_rows[coal_v2]["encrypted_path"] is not None and coal_rows[coal_v2]["chunks"] == [blob_hash],
+           "coalesced v2 changelog snapshot preserved")
+
     # Paginated active-file snapshot: covers all active files, excludes
     # deleted tombstones, and hands off cleanly to /changes via snapshot_cursor.
     snap_files = []
@@ -518,6 +687,14 @@ def main():
         token=access)
     expect(status in (404, 410), "commit after vault delete rejected")
 
+    # Regression (M-5): paginated admin export when ADMIN_TOKEN is configured.
+    admin_token = os.environ.get("ADMIN_TOKEN", "")
+    if admin_token:
+        status, exp_page, _ = request("GET", "/admin/export?limit=1", headers={"X-Admin-Token": admin_token})
+        expect(status == 200 and isinstance(exp_page.get("has_more"), bool)
+               and "next_after_user_id" in exp_page and isinstance(exp_page.get("users"), list),
+               "admin export returns paginated envelope")
+
     # Logout.
     status, body, _ = request("POST", "/auth/logout", {}, token=access)
     expect(status == 204, "logout 204")
@@ -597,6 +774,81 @@ async def ws_test(vid, access, refresh, device_id, mutation, path_hash, other_fi
             except Exception:
                 reused = False
             expect(not reused, "sync token reuse at handshake rejected")
+
+            # Regression (M-4): reauthenticate must reject an already-consumed
+            # handshake sync_token and close the socket with 4401.
+            await ws.send(json.dumps({"type": "reauthenticate", "requestId": "r3", "token": tok["sync_token"]}, separators=(",", ":")))
+            err_msg = None
+            for _ in range(5):
+                try:
+                    msg = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                except websockets.exceptions.ConnectionClosed:
+                    break
+                if msg.get("type") == "session_error":
+                    err_msg = msg
+                    break
+            expect(err_msg is not None and err_msg.get("code") == "unauthorized",
+                   "ws reauthenticate rejects already-consumed handshake token")
+
+        # Regression (M-4): a sync_token consumed by reauthenticate on one socket
+        # cannot be replayed on a subsequent socket either.
+        status, tok2, _ = request("POST", f"/vaults/{vid}/sync-token", {}, token=access)
+        expect(status == 200, "ws second sync token for reauth replay test")
+        async with websockets.connect(
+            ws_url,
+            subprotocols=["sync.v1", f"sync.auth.{tok2['sync_token']}"],
+            additional_headers={"Origin": "http://127.0.0.1:8787"},
+        ) as ws2:
+            await ws2.send(json.dumps({"type": "hello", "requestId": "r4", "clientVersion": "1.0.0", "lastKnownCursor": 0}, separators=(",", ":")))
+            ack2 = json.loads(await asyncio.wait_for(ws2.recv(), 5))
+            expect(ack2["type"] == "hello_ack", "ws2 hello_ack")
+            await ws2.send(json.dumps({"type": "reauthenticate", "requestId": "r5", "token": newtok["sync_token"]}, separators=(",", ":")))
+            err_msg2 = None
+            for _ in range(5):
+                try:
+                    msg = json.loads(await asyncio.wait_for(ws2.recv(), 5))
+                except websockets.exceptions.ConnectionClosed:
+                    break
+                if msg.get("type") == "session_error":
+                    err_msg2 = msg
+                    break
+            expect(err_msg2 is not None and err_msg2.get("code") == "unauthorized",
+                   "ws reauthenticate rejects previously consumed reauth token")
+
+        # Regression (M-1): refresh-token replay revocation must immediately
+        # disconnect active WebSockets belonging to that revoked session.
+        replay_dev = "dev_" + ulid()
+        status, r_login, _ = request("POST", "/auth/login", {**reg, "device_id": replay_dev, "device_name": "Replay WS Device"})
+        expect(status == 200, "login for refresh-replay WS disconnect test")
+        status, r_tok, _ = request("POST", f"/vaults/{vid}/sync-token", {}, token=r_login["access_token"])
+        expect(status == 200, "sync token for refresh-replay WS disconnect test")
+        async with websockets.connect(
+            ws_url,
+            subprotocols=["sync.v1", f"sync.auth.{r_tok['sync_token']}"],
+            additional_headers={"Origin": "http://127.0.0.1:8787"},
+        ) as rws:
+            await rws.send(json.dumps({"type": "hello", "requestId": "r6", "clientVersion": "1.0.0", "lastKnownCursor": 0}, separators=(",", ":")))
+            r_ack = json.loads(await asyncio.wait_for(rws.recv(), 5))
+            expect(r_ack["type"] == "hello_ack", "replay-ws hello_ack")
+
+            status, r_rot, _ = request("POST", "/auth/refresh", {"refresh_token": r_login["refresh_token"]})
+            expect(status == 200 and r_rot["refresh_token"] != r_login["refresh_token"],
+                   "replay-ws refresh rotated")
+            await asyncio.sleep(3.5)
+            status, r_rep, _ = request("POST", "/auth/refresh", {"refresh_token": r_login["refresh_token"]})
+            expect(status == 401 and r_rep["error"]["code"] == "session_revoked",
+                   "replay-ws replayed refresh revokes session")
+
+            closed_code = None
+            for _ in range(5):
+                try:
+                    await asyncio.wait_for(rws.recv(), 5)
+                except websockets.exceptions.ConnectionClosed as closed:
+                    closed_code = getattr(closed, "code", None)
+                    if closed_code is None and getattr(closed, "rcvd", None) is not None:
+                        closed_code = closed.rcvd.code
+                    break
+            expect(closed_code == 4401, f"refresh replay immediately closes active WS with 4401 (got {closed_code})")
     except Exception as e:
         print("WS TEST FAILED:", type(e).__name__, e)
         raise
@@ -648,6 +900,16 @@ def web_cookie_test():
     new_refresh_cookie = next((c for c in new_cookies if c.startswith("refresh_token=")), None)
     expect(new_refresh_cookie is not None, "web refresh sets new refresh cookie")
     new_refresh_value = new_refresh_cookie.split(";")[0].split("=", 1)[1]
+    new_access_cookie = next((c for c in new_cookies if c.startswith("access_token=")), None)
+    expect(new_access_cookie is not None, "web refresh sets new access_token cookie")
+    status, step_body, step_cookies = call("POST", "/auth/step-up", {"password": payload["password"]}, {
+        "Cookie": new_access_cookie.split(";")[0],
+        "Origin": "http://127.0.0.1:8787",
+    })
+    expect(status == 200 and step_body["access_token"] is None and step_body["step_up_expires_in"] > 0,
+           "web step-up returns null access_token in body with step_up_expires_in")
+    expect(any("access_token=" in c and "HttpOnly" in c for c in step_cookies),
+           "web step-up refreshes HttpOnly access_token cookie")
 
     time.sleep(3.5)  # outlast the concurrent-duplicate grace window
     status, body, _ = call("POST", "/auth/refresh", {}, {
