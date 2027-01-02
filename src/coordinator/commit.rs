@@ -238,6 +238,10 @@ fn validate_upsert(m: &CommitMutation) -> ApiResult<UpsertFields<'_>> {
     if chunks.len() > MAX_CHUNKS_PER_MUTATION {
         return Err(ApiError::bad_request("too many chunks in one mutation"));
     }
+    let approx_json_len = chunks.len().saturating_mul(67) + 2;
+    if approx_json_len > MAX_CHUNKS_JSON_BYTES {
+        return Err(ApiError::bad_request("chunks list too large"));
+    }
     // Repeated references to one hash inflate stored metadata without
     // storing data; cap distinct chunks per mutation as well.
     if chunks.iter().collect::<HashSet<_>>().len() > 8192 {

@@ -220,6 +220,10 @@ pub struct Claims {
     /// One-time id for sync tokens: consumed at WS handshake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jti: Option<String>,
+    /// Unix timestamp (seconds) of the last password verification (login/register/step-up).
+    /// Never propagated across /auth/refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_at: Option<i64>,
 }
 
 fn sign_hs256(secret: &str, data: &str) -> String {
@@ -270,8 +274,22 @@ pub struct AuthContext {
     pub device_id: String,
     pub platform: String,
     pub quota_bytes: i64,
-    /// Access-token issue time (unix seconds), for step-up checks.
+    /// Access-token issue time (unix seconds).
+    #[allow(dead_code)]
     pub iat: i64,
+    /// Timestamp (unix seconds) when the user last verified their password.
+    pub step_up_at: Option<i64>,
+}
+
+pub fn require_step_up(auth: &AuthContext, now_s: i64, message: &str) -> ApiResult<()> {
+    let fresh = auth
+        .step_up_at
+        .map(|t| now_s - t <= crate::config::STEP_UP_MAX_AGE_SECONDS)
+        .unwrap_or(false);
+    if !fresh {
+        return Err(ApiError::new(403, "step_up_required", message));
+    }
+    Ok(())
 }
 
 impl AuthContext {
@@ -386,6 +404,7 @@ pub async fn authenticate(req: &Request, env: &Env) -> ApiResult<AuthContext> {
         platform: row.platform,
         quota_bytes: row.quota_bytes,
         iat: claims.iat,
+        step_up_at: claims.step_up_at,
     })
 }
 
@@ -479,6 +498,14 @@ fn urlencode(input: &str) -> String {
     out
 }
 
+pub fn set_access_cookie(headers: &mut Headers, access_token: &str) {
+    let access = format!(
+        "access_token={}; HttpOnly; Secure; SameSite=Lax; Path=/api/v1; Max-Age={}",
+        access_token, ACCESS_TTL_SECONDS
+    );
+    let _ = headers.append("Set-Cookie", &access);
+}
+
 pub fn set_auth_cookies(headers: &mut Headers, access_token: &str, refresh_token: &str) {
     let access = format!(
         "access_token={}; HttpOnly; Secure; SameSite=Lax; Path=/api/v1; Max-Age={}",
@@ -521,6 +548,7 @@ mod tests {
             exp,
             vlt: None,
             jti: None,
+            step_up_at: Some(exp - 900),
         }
     }
 

@@ -92,16 +92,6 @@ export async function api<T>(path: string, init: RequestInit = {}, retry = true)
     } catch {
       // ignore
     }
-    if (
-      resp.status === 403 &&
-      parsed?.error.code === 'step_up_required' &&
-      retry &&
-      !NO_REFRESH_PATHS.includes(path)
-    ) {
-      if (await refreshSession()) {
-        return api<T>(path, init, false)
-      }
-    }
     const err = new ApiError(
       resp.status,
       parsed?.error.code ?? `http_${resp.status}`,

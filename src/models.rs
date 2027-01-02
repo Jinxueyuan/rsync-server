@@ -57,6 +57,13 @@ pub struct KeyEnvelope {
 pub struct UpdateKeyEnvelopeRequest {
     pub expected_key_version: i64,
     pub key_envelope: KeyEnvelope,
+    #[serde(default)]
+    pub allow_clear_recovery: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StepUpRequest {
+    pub password: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,6 +121,8 @@ pub struct MissingBlobsRequest {
 #[derive(Debug, Deserialize)]
 pub struct BlobRegisterRequest {
     pub size_bytes: i64,
+    #[serde(default)]
+    pub reservation_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -256,6 +256,7 @@ impl SyncCoordinator {
         }
         let allow_delete_current = body.mode == "deleted_only";
         let last = batches.len() - 1;
+        let mut applied_any = false;
         for (i, batch) in batches.into_iter().enumerate() {
             let sql_tx = sql.clone();
             let ids = if i == last {
@@ -263,10 +264,20 @@ impl SyncCoordinator {
             } else {
                 Vec::new()
             };
-            run_tx(&storage, "purge", move || {
+            match run_tx(&storage, "purge", move || {
                 purge_apply(&sql_tx, &batch, &ids, allow_delete_current, now)
                     .map_err(|e| ApiError::internal(e.to_string()))
-            })?;
+            }) {
+                Ok(()) => applied_any = true,
+                Err(e) => {
+                    if applied_any {
+                        let _ = schedule_stats_flush(&sql, now);
+                        let _ = kv_set(&sql, "gc_due", &(now + 1000).to_string());
+                        ensure_alarm_at(&self.state, now + 1000).await;
+                    }
+                    return Err(e);
+                }
+            }
         }
         let _ = schedule_stats_flush(&sql, now);
         let _ = kv_set(&sql, "gc_due", &(now + 1000).to_string());

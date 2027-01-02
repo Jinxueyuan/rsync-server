@@ -164,6 +164,26 @@ pub(super) async fn upload_blob(
         ));
     }
 
+    // Fail fast before writing to R2 if GC currently holds a delete claim
+    // for this hash, preventing put-vs-delete data loss (H-1).
+    let prep_resp = do_internal_json(
+        env,
+        vault_id,
+        Method::Post,
+        &format!("/blobs/{}/prepare-upload", hash),
+        None,
+    )
+    .await?;
+    if prep_resp.status_code() >= 400 {
+        let _ = db
+            .prepare("DELETE FROM quota_reservations WHERE id = ?1")
+            .bind(&[js(&reservation_id)])
+            .map_err(db_err)?
+            .run()
+            .await;
+        return Ok(prep_resp);
+    }
+
     let http_meta = HttpMetadata {
         content_type: Some("application/octet-stream".to_string()),
         ..Default::default()
@@ -188,7 +208,7 @@ pub(super) async fn upload_blob(
         vault_id,
         Method::Post,
         &format!("/blobs/{}/register", hash),
-        Some(&json!({ "size_bytes": size_bytes })),
+        Some(&json!({ "size_bytes": size_bytes, "reservation_id": reservation_id })),
     )
     .await?;
     if reg_resp.status_code() >= 400 {

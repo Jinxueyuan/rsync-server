@@ -160,14 +160,44 @@ pub(super) async fn flush_stats_to_d1(env: &Env, vault_id: &str, sql: &SqlStorag
     ])?
     .run()
     .await?;
-    // Clear settled quota reservations now reflected in vaults.used_bytes so
-    // burst uploads do not stay double-counted until the 5-minute TTL expires.
+    // Clear only quota reservations explicitly registered in this DO before
+    // this stats flush (H-3), so in-flight uploads keep their reservations.
+    #[derive(Deserialize)]
+    struct ResIdRow {
+        id: String,
+    }
     let settled_at = meta.last_synced_at.unwrap_or_else(now_ms);
-    let _ = db
-        .prepare("DELETE FROM quota_reservations WHERE vault_id = ?1 AND created_at <= ?2")
-        .bind(&[js(vault_id), ji(settled_at)])?
-        .run()
-        .await;
+    let settled_ids: Vec<String> = sql_query::<ResIdRow>(
+        sql,
+        "SELECT id FROM settled_reservations WHERE created_at <= ? LIMIT 500",
+        vec![sv_i(settled_at)],
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .map(|r| r.id)
+    .collect();
+    for chunk in settled_ids.chunks(50) {
+        let d1_ph: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
+        let d1_binds: Vec<JsValue> = chunk.iter().map(|id| js(id)).collect();
+        if db
+            .prepare(format!(
+                "DELETE FROM quota_reservations WHERE id IN ({})",
+                d1_ph.join(",")
+            ))
+            .bind(&d1_binds)?
+            .run()
+            .await
+            .is_ok()
+        {
+            let do_ph = vec!["?"; chunk.len()].join(",");
+            let do_binds: Vec<SqlStorageValue> = chunk.iter().map(|id| sv_s(id)).collect();
+            let _ = sql_exec(
+                sql,
+                &format!("DELETE FROM settled_reservations WHERE id IN ({do_ph})"),
+                do_binds,
+            );
+        }
+    }
     Ok(())
 }
 

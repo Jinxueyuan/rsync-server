@@ -354,6 +354,16 @@ impl DurableObject for SyncCoordinator {
                     }
                 }
                 if session_ok {
+                    if let Some(jti) = verified.as_ref().and_then(|c| c.jti.as_deref()) {
+                        let key = format!("jti:{jti}");
+                        if kv_get(&sql, &key).ok().flatten().is_some() {
+                            session_ok = false;
+                        } else if let Some(exp) = verified.as_ref().map(|c| c.exp) {
+                            let _ = kv_set(&sql, &key, &exp.to_string());
+                        }
+                    }
+                }
+                if session_ok {
                     hello_state.auth_expires_at = now_ms() + socket_auth_seconds(&self.env) * 1000;
                     let _ = ws.serialize_attachment(&hello_state);
                     let ack = format!(
@@ -466,7 +476,14 @@ impl SyncCoordinator {
                 self.handle_vault_delete(&vault_id).await
             }
             (Method::Post, ["_internal", "close-session"]) => self.handle_close_session(req).await,
+            (Method::Post, ["_internal", "close-sessions"]) => {
+                self.handle_close_sessions(req).await
+            }
             (Method::Post, ["blobs", "missing"]) => self.handle_missing(req).await,
+            (Method::Post, ["blobs", hash, "prepare-upload"]) => {
+                let hash = hash.to_string();
+                self.handle_blob_prepare_upload(&hash).await
+            }
             (Method::Post, ["blobs", hash, "register"]) => {
                 let hash = hash.to_string();
                 self.handle_blob_register(&hash, req).await

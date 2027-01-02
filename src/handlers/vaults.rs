@@ -164,6 +164,7 @@ pub(super) async fn authenticate_vault(
         platform: row.platform,
         quota_bytes: row.quota_bytes,
         iat: claims.iat,
+        step_up_at: claims.step_up_at,
     };
     let vault = VaultRow {
         id: row.v_id.unwrap_or_default(),
@@ -520,10 +521,23 @@ pub(super) async fn put_key_envelope(
     env: &Env,
     vault_id: &str,
 ) -> ApiResult<Response> {
-    let (auth, _row) = authenticate_vault(&req, env, vault_id).await?;
+    let (auth, current) = authenticate_vault(&req, env, vault_id).await?;
     auth.require_native()?;
+    require_step_up(
+        &auth,
+        now() / 1000,
+        "rotating the key envelope requires recent password verification; call /auth/step-up and retry",
+    )?;
     let body: UpdateKeyEnvelopeRequest = parse_body(&mut req).await?;
     validate_key_envelope(&body.key_envelope)?;
+    if current.recovery_wrapped_key.is_some()
+        && body.key_envelope.recovery_wrapped_vault_key.is_none()
+        && !body.allow_clear_recovery
+    {
+        return Err(ApiError::bad_request(
+            "cannot clear existing recovery envelope without allow_clear_recovery=true",
+        ));
+    }
     if body.key_envelope.key_version != body.expected_key_version + 1 {
         return Err(ApiError::bad_request(
             "key_envelope.key_version must be expected_key_version + 1",
@@ -712,15 +726,12 @@ pub(super) async fn do_internal_json(
 
 pub(super) async fn delete_vault(req: Request, env: &Env, vault_id: &str) -> ApiResult<Response> {
     let (auth, _vault) = authenticate_vault(&req, env, vault_id).await?;
-    // Deleting an entire vault is irreversible: require a recently issued
-    // access token (step-up), matching history/purge.
-    if now() / 1000 - auth.iat > STEP_UP_MAX_AGE_SECONDS {
-        return Err(ApiError::new(
-            403,
-            "step_up_required",
-            "deleting a vault requires a recently issued access token; refresh and retry",
-        ));
-    }
+    // Deleting an entire vault is irreversible: require recent password verification.
+    require_step_up(
+        &auth,
+        now() / 1000,
+        "deleting a vault requires recent password verification; call /auth/step-up and retry",
+    )?;
     // Tombstone the coordinator first so a transient DO failure never leaves
     // D1 marked deleted while R2 blobs and used_bytes remain stranded forever.
     let mut notified = false;
@@ -777,6 +788,7 @@ pub(super) async fn issue_sync_token(
         exp: now / 1000 + ttl,
         vlt: Some(vault_id.to_string()),
         jti: Some(new_id("jti")),
+        step_up_at: None,
     };
     let token = sign_jwt(&jwt_secret(env)?, &claims)?;
     let url = req.url().map_err(|_| ApiError::internal("invalid url"))?;

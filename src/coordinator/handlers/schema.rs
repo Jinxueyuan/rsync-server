@@ -74,6 +74,9 @@ impl SyncCoordinator {
             "CREATE INDEX IF NOT EXISTS idx_commit_idempotency_created ON commit_idempotency(created_at)",
             "CREATE INDEX IF NOT EXISTS idx_changelog_version ON changelog(version_id)",
             "CREATE INDEX IF NOT EXISTS idx_changelog_file ON changelog(file_id)",
+            "CREATE TABLE IF NOT EXISTS settled_reservations (\
+                id TEXT PRIMARY KEY,\
+                created_at INTEGER NOT NULL)",
         ];
         for stmt in statements {
             sql_exec(sql, stmt, vec![])?;

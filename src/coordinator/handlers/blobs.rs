@@ -31,6 +31,31 @@ impl SyncCoordinator {
         Ok(json_response(&json!({ "missing": missing }), 200))
     }
 
+    /// Pre-upload GC claim check (H-1): reject uploads while GC holds a
+    /// delete claim for this hash so R2 put cannot race with R2 delete.
+    pub(in crate::coordinator) async fn handle_blob_prepare_upload(
+        &self,
+        hash: &str,
+    ) -> ApiResult<Response> {
+        if !is_sha256_hex(hash) {
+            return Err(ApiError::bad_request("invalid sha256 hash"));
+        }
+        let sql = self.state.storage().sql();
+        let existing = sql_one::<BlobRow>(
+            &sql,
+            "SELECT hash, size_bytes, ref_count, orphaned_at, deleting_at, ever_referenced, created_at FROM blobs WHERE hash = ?",
+            vec![sv_s(hash)],
+        )?;
+        if let Some(blob) = existing {
+            if blob.deleting_at.is_some() {
+                return Err(ApiError::conflict(
+                    "blob is being garbage-collected; retry upload",
+                ));
+            }
+        }
+        Ok(json_response(&json!({ "ok": true }), 200))
+    }
+
     pub(in crate::coordinator) async fn handle_blob_register(
         &self,
         hash: &str,
@@ -70,6 +95,15 @@ impl SyncCoordinator {
                 )
                 ?;
             }
+            if let Some(ref res_id) = body.reservation_id {
+                if validate_id(res_id, "res") {
+                    let _ = sql_exec(
+                        &sql,
+                        "INSERT OR IGNORE INTO settled_reservations (id, created_at) VALUES (?, ?)",
+                        vec![sv_s(res_id), sv_i(now)],
+                    );
+                }
+            }
             return Ok(json_response(
                 &json!({ "hash": hash, "size_bytes": blob.size_bytes, "exists": true }),
                 200,
@@ -81,6 +115,15 @@ impl SyncCoordinator {
              VALUES (?, ?, 0, ?, 0, ?)",
             vec![sv_s(hash), sv_i(body.size_bytes), sv_i(now), sv_i(now)],
         )?;
+        if let Some(ref res_id) = body.reservation_id {
+            if validate_id(res_id, "res") {
+                let _ = sql_exec(
+                    &sql,
+                    "INSERT OR IGNORE INTO settled_reservations (id, created_at) VALUES (?, ?)",
+                    vec![sv_s(res_id), sv_i(now)],
+                );
+            }
+        }
         mark_stats_dirty(&sql, now)?;
         let due = schedule_stats_flush(&sql, now);
         ensure_alarm_at(&self.state, due).await;
@@ -162,6 +205,27 @@ impl SyncCoordinator {
         for ws in self.state.get_websockets_with_tag(&tag) {
             let _ = ws.close(Some(4401), Some("session revoked"));
             closed += 1;
+        }
+        Ok(json_response(&json!({ "closed": closed }), 200))
+    }
+
+    /// Batch version of handle_close_session to avoid O(S * V) RPCs on reset/disable.
+    pub(in crate::coordinator) async fn handle_close_sessions(
+        &self,
+        mut req: Request,
+    ) -> ApiResult<Response> {
+        #[derive(Deserialize)]
+        struct Body {
+            session_ids: Vec<String>,
+        }
+        let body: Body = parse_json_body(&mut req).await?;
+        let mut closed = 0;
+        for sid in body.session_ids {
+            let tag = format!("sid:{sid}");
+            for ws in self.state.get_websockets_with_tag(&tag) {
+                let _ = ws.close(Some(4401), Some("session revoked"));
+                closed += 1;
+            }
         }
         Ok(json_response(&json!({ "closed": closed }), 200))
     }

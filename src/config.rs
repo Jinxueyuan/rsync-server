@@ -22,8 +22,10 @@ pub const PBKDF2_ITERATIONS: u32 = 600_000;
 pub const DEFAULT_QUOTA_BYTES: i64 = 10 * 1024 * 1024 * 1024;
 /// Maximum ciphertext chunk size: 2 MiB plaintext + AEAD overhead.
 pub const MAX_CHUNK_BYTES: usize = 2_097_193;
-/// Maximum chunks referenced by one commit mutation.
-pub const MAX_CHUNKS_PER_MUTATION: usize = 65_536;
+/// Maximum chunks referenced by one commit mutation (8,192 * 2 MiB = 16 GiB).
+pub const MAX_CHUNKS_PER_MUTATION: usize = 8_192;
+/// Hard cap on serialized chunks_json length per mutation to prevent DO SQLite amplification.
+pub const MAX_CHUNKS_JSON_BYTES: usize = 600_000;
 /// Bounds on encrypted metadata stored in DO SQLite (not quota-counted).
 pub const MAX_ENCRYPTED_PATH_LEN: usize = 8192;
 pub const MAX_ENCRYPTED_META_LEN: usize = 65_536;

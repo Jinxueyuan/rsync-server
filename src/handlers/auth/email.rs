@@ -172,6 +172,13 @@ pub(in crate::handlers) async fn verify_email(mut req: Request, env: &Env) -> Ap
     check_origin_if_present(&req)?;
     let body: VerifyEmailRequest = parse_body(&mut req).await?;
     let db = env.d1("DB").map_err(db_err)?;
+    check_rate_limit(
+        &db,
+        &format!("verify-ip:{}", sha256_hex(client_ip(&req).as_bytes())),
+        30,
+        3_600_000,
+    )
+    .await?;
     let user_id = consume_email_token(&db, &body.token, "verify").await?;
     let Some(user_id) = user_id else {
         return Err(ApiError::bad_request("invalid or expired token"));
@@ -300,7 +307,7 @@ pub(in crate::handlers) async fn reset_password(
     let password_hash = hash_password(&body.password).await?;
     db_run(
         &db,
-        "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
+        "UPDATE users SET password_hash = ?1, email_verified_at = COALESCE(email_verified_at, ?2), updated_at = ?2 WHERE id = ?3",
         &[js(&password_hash), ji(now()), js(&user_id)],
     )
     .await?;
@@ -323,9 +330,8 @@ pub(in crate::handlers) async fn reset_password(
         &[ji(now()), js(&user_id)],
     )
     .await?;
-    for s in sessions {
-        close_session_websockets(env, &db, &user_id, &s.id).await;
-    }
+    let session_ids: Vec<String> = sessions.into_iter().map(|s| s.id).collect();
+    close_sessions_websockets(env, &db, &user_id, &session_ids).await;
     Ok(json_response(&json!({ "status": "password_reset" }), 200))
 }
 

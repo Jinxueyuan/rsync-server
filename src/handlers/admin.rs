@@ -196,9 +196,8 @@ pub(super) async fn admin_patch_user(
                 &[ji(now), js(user_id)],
             )
             .await?;
-            for s in sessions {
-                close_session_websockets(env, &db, user_id, &s.id).await;
-            }
+            let session_ids: Vec<String> = sessions.into_iter().map(|s| s.id).collect();
+            close_sessions_websockets(env, &db, user_id, &session_ids).await;
         }
         Some(false) => {
             db_run(
@@ -281,35 +280,85 @@ struct ExportSession {
 
 pub(super) async fn admin_export(req: Request, env: &Env) -> ApiResult<Response> {
     require_admin(&req, env).await?;
+    let mut after_user_id: Option<String> = None;
+    let mut limit: i64 = 500;
+    if let Ok(url) = req.url() {
+        for (k, v) in url.query_pairs() {
+            if k == "after_user_id" && !v.is_empty() {
+                after_user_id = Some(v.to_string());
+            } else if k == "limit" {
+                limit = v
+                    .parse::<i64>()
+                    .map_err(|_| ApiError::bad_request("limit must be an integer"))?
+                    .clamp(1, 1000);
+            }
+        }
+    }
     let db = env.d1("DB").map_err(db_err)?;
-    let users = db_all::<ExportUser>(
-        &db,
-        "SELECT id, email, password_hash, quota_bytes, email_verified_at, \
-                disabled_at, created_at, updated_at FROM users ORDER BY created_at",
-        &[],
-    )
-    .await?;
-    let vaults = db_all::<ExportVault>(
-        &db,
-        "SELECT id, user_id, name, kdf_algorithm, kdf_salt, kdf_params_json, \
-                wrapped_vault_key, wrap_nonce, key_version, recovery_wrapped_key, \
-                recovery_wrap_nonce, used_bytes, current_bytes, history_bytes, \
-                reclaiming_bytes, file_count, version_count, retention_days, \
-                max_versions, last_synced_at, deleted_at, created_at \
-         FROM vaults ORDER BY created_at",
-        &[],
-    )
-    .await?;
-    let sessions = db_all::<ExportSession>(
-        &db,
-        "SELECT id, user_id, device_id, device_name, platform, expires_at, \
-                last_active_at, revoked_at, created_at, security_event \
-         FROM sessions ORDER BY created_at",
-        &[],
-    )
-    .await?;
+    let mut users = if let Some(after) = &after_user_id {
+        db_all::<ExportUser>(
+            &db,
+            "SELECT id, email, password_hash, quota_bytes, email_verified_at, \
+                    disabled_at, created_at, updated_at \
+             FROM users WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
+            &[js(after), ji(limit + 1)],
+        )
+        .await?
+    } else {
+        db_all::<ExportUser>(
+            &db,
+            "SELECT id, email, password_hash, quota_bytes, email_verified_at, \
+                    disabled_at, created_at, updated_at \
+             FROM users ORDER BY id ASC LIMIT ?1",
+            &[ji(limit + 1)],
+        )
+        .await?
+    };
+    let has_more = users.len() as i64 > limit;
+    if has_more {
+        users.truncate(limit as usize);
+    }
+    let next_after_user_id = if has_more {
+        users.last().map(|u| u.id.clone())
+    } else {
+        None
+    };
+    let mut vaults = Vec::new();
+    let mut sessions = Vec::new();
+    for chunk in users.chunks(50) {
+        let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
+        let in_clause = placeholders.join(",");
+        let binds: Vec<JsValue> = chunk.iter().map(|u| js(&u.id)).collect();
+        let mut v_rows = db_all::<ExportVault>(
+            &db,
+            &format!(
+                "SELECT id, user_id, name, kdf_algorithm, kdf_salt, kdf_params_json, \
+                        wrapped_vault_key, wrap_nonce, key_version, recovery_wrapped_key, \
+                        recovery_wrap_nonce, used_bytes, current_bytes, history_bytes, \
+                        reclaiming_bytes, file_count, version_count, retention_days, \
+                        max_versions, last_synced_at, deleted_at, created_at \
+                 FROM vaults WHERE user_id IN ({in_clause}) ORDER BY id ASC"
+            ),
+            &binds,
+        )
+        .await?;
+        vaults.append(&mut v_rows);
+        let mut s_rows = db_all::<ExportSession>(
+            &db,
+            &format!(
+                "SELECT id, user_id, device_id, device_name, platform, expires_at, \
+                        last_active_at, revoked_at, created_at, security_event \
+                 FROM sessions WHERE user_id IN ({in_clause}) ORDER BY id ASC"
+            ),
+            &binds,
+        )
+        .await?;
+        sessions.append(&mut s_rows);
+    }
     let payload = json!({
         "exported_at": now(),
+        "has_more": has_more,
+        "next_after_user_id": next_after_user_id,
         "users": serde_json::to_value(&users)
             .map_err(|e| ApiError::internal(format!("export users: {e}")))?,
         "vaults": serde_json::to_value(&vaults)

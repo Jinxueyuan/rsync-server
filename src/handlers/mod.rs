@@ -206,6 +206,7 @@ async fn dispatch(req: Request, env: &Env) -> ApiResult<Response> {
         (Method::Post, ["auth", "login"]) => login(req, env).await,
         (Method::Post, ["auth", "refresh"]) => refresh(req, env).await,
         (Method::Post, ["auth", "logout"]) => logout(req, env).await,
+        (Method::Post, ["auth", "step-up"]) => step_up(req, env).await,
         (Method::Post, ["auth", "verify-email"]) => verify_email(req, env).await,
         (Method::Post, ["auth", "resend-verification"]) => resend_verification(req, env).await,
         (Method::Post, ["auth", "forgot-password"]) => forgot_password(req, env).await,
@@ -285,12 +286,12 @@ async fn dispatch(req: Request, env: &Env) -> ApiResult<Response> {
             // Irreversible history purge requires a freshly issued access
             // token (step-up): a long-lived stolen token alone is not
             // enough. Clients refresh and retry on step_up_required.
-            if tail == ["history", "purge"] && now() / 1000 - auth.iat > STEP_UP_MAX_AGE_SECONDS {
-                return Err(ApiError::new(
-                    403,
-                    "step_up_required",
-                    "history purge requires a recently issued access token; refresh and retry",
-                ));
+            if tail == ["history", "purge"] {
+                require_step_up(
+                    &auth,
+                    now() / 1000,
+                    "history purge requires recent password verification; call /auth/step-up and retry",
+                )?;
             }
             forward_to_do(
                 req,

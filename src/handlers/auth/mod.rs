@@ -80,6 +80,7 @@ fn session_response(
         exp: now / 1000 + ACCESS_TTL_SECONDS,
         vlt: None,
         jti: None,
+        step_up_at: Some(now / 1000),
     };
     let access_token = sign_jwt(&jwt_secret(env)?, &claims)?;
     let is_web = body.platform == "web";
@@ -437,6 +438,19 @@ pub(super) async fn refresh(mut req: Request, env: &Env) -> ApiResult<Response> 
                 &[ji(now), js(&h.session_id)],
             )
             .await?;
+            #[derive(Deserialize)]
+            struct OwnerRow {
+                user_id: String,
+            }
+            if let Ok(Some(owner)) = db_first::<OwnerRow>(
+                &db,
+                "SELECT user_id FROM sessions WHERE id = ?1",
+                &[js(&h.session_id)],
+            )
+            .await
+            {
+                close_session_websockets(env, &db, &owner.user_id, &h.session_id).await;
+            }
         }
         return Err(ApiError::session_revoked("refresh token invalid or reused"));
     };
@@ -508,6 +522,7 @@ pub(super) async fn refresh(mut req: Request, env: &Env) -> ApiResult<Response> 
         exp: now / 1000 + ACCESS_TTL_SECONDS,
         vlt: None,
         jti: None,
+        step_up_at: None,
     };
     let access_token = sign_jwt(&secret, &claims)?;
     let is_web = session.platform == "web" || via_cookie;
@@ -530,14 +545,17 @@ pub(super) struct HistoryRow {
     rotated_at: i64,
 }
 
-/// Best-effort: close the session's websockets in every vault DO so
-/// revocation/logout disconnects realtime clients immediately.
-pub(super) async fn close_session_websockets(
+/// Best-effort: close websockets for one or more revoked sessions across
+/// every active vault DO in parallel (O(V) RPCs instead of O(S * V)).
+pub(super) async fn close_sessions_websockets(
     env: &Env,
     db: &d1::D1Database,
     user_id: &str,
-    session_id: &str,
+    session_ids: &[String],
 ) {
+    if session_ids.is_empty() {
+        return;
+    }
     #[derive(Deserialize)]
     struct VaultIdRow {
         id: String,
@@ -549,16 +567,82 @@ pub(super) async fn close_session_websockets(
     )
     .await
     .unwrap_or_default();
-    for v in vaults {
-        let _ = do_internal_json(
+    let payload = json!({ "session_ids": session_ids });
+    let futs = vaults.iter().map(|v| {
+        do_internal_json(
             env,
             &v.id,
             Method::Post,
-            "/_internal/close-session",
-            Some(&json!({ "session_id": session_id })),
+            "/_internal/close-sessions",
+            Some(&payload),
         )
-        .await;
+    });
+    let _ = futures_util::future::join_all(futs).await;
+}
+
+pub(super) async fn close_session_websockets(
+    env: &Env,
+    db: &d1::D1Database,
+    user_id: &str,
+    session_id: &str,
+) {
+    close_sessions_websockets(env, db, user_id, &[session_id.to_string()]).await;
+}
+
+/// Re-verify the account password to mint a short-lived step-up access JWT.
+pub(super) async fn step_up(mut req: Request, env: &Env) -> ApiResult<Response> {
+    let auth = authenticate(&req, env).await?;
+    let body: StepUpRequest = parse_body(&mut req).await?;
+    if body.password.is_empty() || body.password.len() > 1024 {
+        return Err(ApiError::unauthorized("invalid password"));
     }
+    let db = env.d1("DB").map_err(db_err)?;
+    check_rate_limit(
+        &db,
+        &format!("step-up-ip:{}", sha256_hex(client_ip(&req).as_bytes())),
+        30,
+        600_000,
+    )
+    .await?;
+    check_rate_limit(&db, &format!("step-up-usr:{}", auth.user_id), 15, 600_000).await?;
+    #[derive(Deserialize)]
+    struct PwRow {
+        password_hash: String,
+    }
+    let row = db_first::<PwRow>(
+        &db,
+        "SELECT password_hash FROM users WHERE id = ?1",
+        &[js(&auth.user_id)],
+    )
+    .await?
+    .ok_or_else(|| ApiError::unauthorized("invalid password"))?;
+    if !verify_password(&body.password, &row.password_hash).await {
+        return Err(ApiError::unauthorized("invalid password"));
+    }
+    let now = now();
+    let claims = Claims {
+        sub: auth.user_id,
+        sid: auth.session_id,
+        dev: auth.device_id,
+        typ: "access".into(),
+        iat: now / 1000,
+        exp: now / 1000 + ACCESS_TTL_SECONDS,
+        vlt: None,
+        jti: None,
+        step_up_at: Some(now / 1000),
+    };
+    let access_token = sign_jwt(&jwt_secret(env)?, &claims)?;
+    let is_web = auth.platform == "web";
+    let payload = json!({
+        "access_token": if is_web { Value::Null } else { Value::String(access_token.clone()) },
+        "access_expires_in": ACCESS_TTL_SECONDS,
+        "step_up_expires_in": STEP_UP_MAX_AGE_SECONDS,
+    });
+    let mut resp = json_response(&payload, 200);
+    if is_web {
+        set_access_cookie(resp.headers_mut(), &access_token);
+    }
+    Ok(resp)
 }
 
 pub(super) async fn logout(mut req: Request, env: &Env) -> ApiResult<Response> {
