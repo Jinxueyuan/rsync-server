@@ -20,14 +20,21 @@ const TURNSTILE_SITE_KEY = import.meta.env.VITE_TURNSTILE_SITE_KEY as string | u
 // ALLOW_DEV_BYPASS=1 in .dev.vars.
 export function TurnstileField({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const ref = useRef<HTMLDivElement>(null)
+  const [siteKey, setSiteKey] = useState<string | null | undefined>(TURNSTILE_SITE_KEY)
   useEffect(() => {
-    if (!TURNSTILE_SITE_KEY || !ref.current) return
+    if (TURNSTILE_SITE_KEY) return
+    api<{ turnstile_site_key?: string | null }>('/config', undefined, false)
+      .then((c) => setSiteKey(c?.turnstile_site_key ?? null))
+      .catch(() => setSiteKey(null))
+  }, [])
+  useEffect(() => {
+    if (!siteKey || !ref.current) return
     let widgetId: string | undefined
     let cancelled = false
     const render = () => {
       if (cancelled || !ref.current || !window.turnstile) return
       widgetId = window.turnstile.render(ref.current, {
-        sitekey: TURNSTILE_SITE_KEY,
+        sitekey: siteKey,
         callback: (token: string) => onChange(token),
         'expired-callback': () => onChange(''),
         'error-callback': () => onChange(''),
@@ -47,8 +54,11 @@ export function TurnstileField({ value, onChange }: { value: string; onChange: (
       if (widgetId && window.turnstile) window.turnstile.remove(widgetId)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-  if (TURNSTILE_SITE_KEY) {
+  }, [siteKey])
+  if (siteKey === undefined) {
+    return <div className="text-xs text-slate-400">正在加载人机验证…</div>
+  }
+  if (siteKey) {
     return <div ref={ref} />
   }
   if (!import.meta.env.DEV) {

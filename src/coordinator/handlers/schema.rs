@@ -70,6 +70,7 @@ impl SyncCoordinator {
             "CREATE TABLE IF NOT EXISTS commit_idempotency (\
                 idempotency_key TEXT PRIMARY KEY,\
                 response_json TEXT NOT NULL,\
+                request_hash TEXT,\
                 created_at INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS idx_commit_idempotency_created ON commit_idempotency(created_at)",
             "CREATE INDEX IF NOT EXISTS idx_changelog_version ON changelog(version_id)",
@@ -108,6 +109,7 @@ impl SyncCoordinator {
                     ("chunks_json", "TEXT"),
                 ],
             ),
+            ("commit_idempotency", vec![("request_hash", "TEXT")]),
         ] {
             let existing: Vec<Col> =
                 sql_query(sql, &format!("PRAGMA table_info({table})"), vec![])?;

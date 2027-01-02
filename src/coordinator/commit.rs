@@ -295,6 +295,7 @@ struct CommitCache {
     /// version_id -> row, for coalescing checks.
     versions: HashMap<String, VersionRow>,
     existing_blobs: HashSet<String>,
+    blob_sizes: HashMap<String, i64>,
 }
 
 impl CommitCache {
@@ -415,13 +416,34 @@ impl CommitCache {
                 .cloned()
                 .collect()
         };
-        let existing_blobs = existing_blob_hashes(sql, &all_chunks)?;
+        #[derive(Deserialize)]
+        struct BlobSizeRow {
+            hash: String,
+            size_bytes: i64,
+        }
+        let mut existing_blobs = HashSet::new();
+        let mut blob_sizes = HashMap::new();
+        for batch in all_chunks.chunks(100) {
+            let placeholders = vec!["?"; batch.len()].join(",");
+            let rows: Vec<BlobSizeRow> = sql_query(
+                sql,
+                &format!(
+                    "SELECT hash, size_bytes FROM blobs WHERE deleting_at IS NULL AND hash IN ({placeholders})"
+                ),
+                batch.iter().map(|h| sv_s(h)).collect(),
+            )?;
+            for r in rows {
+                existing_blobs.insert(r.hash.clone());
+                blob_sizes.insert(r.hash, r.size_bytes);
+            }
+        }
 
         Ok(Self {
             files,
             path_owners,
             versions,
             existing_blobs,
+            blob_sizes,
         })
     }
 
@@ -477,6 +499,16 @@ fn apply_upsert(
     if !missing.is_empty() {
         return Err(ApiError::missing_blobs(missing));
     }
+    let expected_bytes: i64 = fields
+        .chunks
+        .iter()
+        .filter_map(|h| cache.blob_sizes.get(h))
+        .sum();
+    if fields.ciphertext_bytes != expected_bytes {
+        return Err(ApiError::bad_request(
+            "ciphertext_bytes does not match sum of chunk sizes",
+        ));
+    }
 
     let new_revision = current_revision + 1;
     let version_id = new_id("ver");
@@ -499,6 +531,13 @@ fn apply_upsert(
                     vec![sv_s(&old.version_id)],
                 )?;
                 release_chunks(sql, &parse_chunks(&old.chunks_json), now)?;
+                sql_exec(
+                    sql,
+                    "UPDATE changelog SET encrypted_path = NULL, path_hash = NULL, \
+                     encrypted_meta = NULL, ciphertext_bytes = NULL, chunks_json = NULL \
+                     WHERE version_id = ?",
+                    vec![sv_s(&old.version_id)],
+                )?;
             }
         }
     }
@@ -600,10 +639,13 @@ fn apply_delete(
     now: i64,
     current_cursor: i64,
 ) -> ApiResult<(CommitResultItem, i64)> {
-    let f = cache
+    let (f, was_deleted) = cache
         .file(&m.file_id)
-        .map(|(f, _)| f.clone())
+        .map(|(f, d)| (f.clone(), *d))
         .ok_or_else(|| ApiError::not_found("file not found"))?;
+    if was_deleted {
+        return Err(ApiError::conflict("file is already deleted"));
+    }
     if m.base_revision != f.revision {
         return Err(ApiError::stale_revision(
             f.revision,

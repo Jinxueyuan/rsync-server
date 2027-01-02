@@ -177,7 +177,7 @@ pub(super) fn select_purge_versions(
                 .collect();
             let file = sql_one::<FileRef>(
                 sql,
-                "SELECT file_id, current_version_id FROM files WHERE file_id = ?",
+                "SELECT file_id, current_version_id, deleted_at FROM files WHERE file_id = ?",
                 vec![sv_s(&file_id)],
             )?;
             let Some(file) = file else {
@@ -188,10 +188,21 @@ pub(super) fn select_purge_versions(
                 &format!("SELECT {VERSION_COLUMNS} FROM file_versions WHERE file_id = ?"),
                 vec![sv_s(&file_id)],
             )?;
+            let protected_deleted_content = if file.deleted_at.is_some() {
+                versions
+                    .iter()
+                    .filter(|v| v.is_deleted == 0)
+                    .max_by_key(|v| v.revision)
+                    .map(|v| v.version_id.clone())
+            } else {
+                None
+            };
             let selected = versions
                 .into_iter()
                 .filter(|v| {
-                    wanted.contains(&v.version_id) && v.version_id != file.current_version_id
+                    wanted.contains(&v.version_id)
+                        && v.version_id != file.current_version_id
+                        && protected_deleted_content.as_deref() != Some(v.version_id.as_str())
                 })
                 .collect();
             Ok((selected, vec![]))
@@ -205,6 +216,7 @@ pub(super) struct FileRef {
     #[allow(dead_code)]
     file_id: String,
     current_version_id: String,
+    deleted_at: Option<i64>,
 }
 
 pub(super) fn compute_reclaimable(sql: &SqlStorage, versions: &[VersionRow]) -> Result<i64> {

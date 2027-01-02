@@ -41,7 +41,7 @@ pub fn ulid() -> String {
     bytes[4] = ((ts >> 8) & 0xff) as u8;
     bytes[5] = (ts & 0xff) as u8;
     let mut rand = [0u8; 10];
-    let _ = getrandom::getrandom(&mut rand);
+    getrandom::getrandom(&mut rand).expect("csprng failure");
     bytes[6..].copy_from_slice(&rand);
 
     let mut out = String::with_capacity(26);

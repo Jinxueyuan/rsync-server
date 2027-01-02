@@ -147,6 +147,9 @@ impl SyncCoordinator {
             }
             None => None,
         };
+        let request_hash = serde_json::to_vec(&body.mutations)
+            .map(|b| sha256_hex(&b))
+            .unwrap_or_default();
         let now = now_ms();
         let storage = self.state.storage();
         let sql = storage.sql();
@@ -154,19 +157,28 @@ impl SyncCoordinator {
         let device_for_broadcast = device_id.clone();
         let sql_tx = sql.clone();
         let idem_key_tx = idempotency_key.clone();
+        let req_hash_tx = request_hash.clone();
         let (payload_val, cursor, replayed) = run_tx(&storage, "commit", move || {
             if let Some(ref key) = idem_key_tx {
                 #[derive(Deserialize)]
                 struct IdemRow {
                     response_json: String,
+                    request_hash: Option<String>,
                     created_at: i64,
                 }
                 if let Some(row) = sql_one::<IdemRow>(
                     &sql_tx,
-                    "SELECT response_json, created_at FROM commit_idempotency WHERE idempotency_key = ?",
+                    "SELECT response_json, request_hash, created_at FROM commit_idempotency WHERE idempotency_key = ?",
                     vec![sv_s(key)],
                 )? {
                     if now - row.created_at <= COMMIT_IDEMPOTENCY_TTL_MS {
+                        if let Some(ref stored_hash) = row.request_hash {
+                            if stored_hash != &req_hash_tx {
+                                return Err(ApiError::conflict(
+                                    "idempotency_key was already used with a different commit payload",
+                                ));
+                            }
+                        }
                         let cached: Value = serde_json::from_str(&row.response_json)?;
                         let cached_cursor = cached
                             .get("cursor")
@@ -192,9 +204,14 @@ impl SyncCoordinator {
             if let Some(ref key) = idem_key_tx {
                 sql_exec(
                     &sql_tx,
-                    "INSERT OR REPLACE INTO commit_idempotency (idempotency_key, response_json, created_at) \
-                     VALUES (?, ?, ?)",
-                    vec![sv_s(key), sv_s(&payload_val.to_string()), sv_i(now)],
+                    "INSERT OR REPLACE INTO commit_idempotency (idempotency_key, response_json, request_hash, created_at) \
+                     VALUES (?, ?, ?, ?)",
+                    vec![
+                        sv_s(key),
+                        sv_s(&payload_val.to_string()),
+                        sv_s(&req_hash_tx),
+                        sv_i(now),
+                    ],
                 )?;
             }
             Ok((payload_val, cursor, false))

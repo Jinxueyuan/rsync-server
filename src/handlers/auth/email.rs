@@ -26,7 +26,12 @@ fn parse_email_from(from: &str) -> (Option<String>, String) {
     (None, from.to_string())
 }
 
-fn request_origin(req: &Request) -> String {
+fn public_base_url(env: &Env, req: &Request) -> String {
+    let configured = env_str(env, "PUBLIC_BASE_URL", "");
+    let trimmed = configured.trim().trim_end_matches('/');
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
     match req.url() {
         Ok(url) => {
             let host = url.host_str().unwrap_or("localhost");
@@ -158,7 +163,7 @@ pub(super) async fn send_verification_email(
     email: &str,
 ) -> ApiResult<()> {
     let token = issue_email_token(db, user_id, "verify", 24 * 3_600_000).await?;
-    let link = format!("{}/verify-email?token={}", request_origin(req), token);
+    let link = format!("{}/verify-email?token={}", public_base_url(env, req), token);
     send_email(
         env,
         email,
@@ -265,7 +270,11 @@ pub(in crate::handlers) async fn forgot_password(
             db_first::<EmailRow>(&db, "SELECT id FROM users WHERE email = ?1", &[js(&email)]).await
         {
             if let Ok(token) = issue_email_token(&db, &user.id, "reset", 3_600_000).await {
-                let link = format!("{}/reset-password?token={}", request_origin(&req), token);
+                let link = format!(
+                    "{}/reset-password?token={}",
+                    public_base_url(env, &req),
+                    token
+                );
                 let _ = send_email(
                     env,
                     &email,
