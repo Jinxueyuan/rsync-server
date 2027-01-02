@@ -32,7 +32,7 @@ wrangler deploy
 | `migrations/` | D1 schema migrations |
 | `web/` | Vite + React + TypeScript + Tailwind CSS capacity dashboard |
 | `public/` | Built dashboard assets (Workers Static Assets, SPA fallback) |
-| `scripts/integration_test.py` | End-to-end REST + WebSocket smoke test |
+| `tests/integration/` | End-to-end REST + WebSocket pytest suite |
 
 ## API surface
 
@@ -60,7 +60,7 @@ cargo install worker-build --locked --version 0.10.0
 worker-build --release
 wrangler dev --port 8787 --ip 127.0.0.1
 # in another terminal:
-uv run --no-project --with websockets python scripts/integration_test.py
+uv run --no-project --with pytest --with websockets pytest tests/integration -v
 ```
 
 For local development create `.dev.vars` (git-ignored):

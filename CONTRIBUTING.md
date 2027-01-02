@@ -20,7 +20,7 @@ cd web && npm run build && cd ..   # public/ must stay in sync with web/src
 ```
 
 Plus the integration test against local wrangler dev
-(`scripts/integration_test.py`, see README).
+(`tests/integration/`, see README).
 
 ## Guidelines
 

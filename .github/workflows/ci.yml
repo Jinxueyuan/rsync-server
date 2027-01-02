@@ -72,9 +72,10 @@ jobs:
       - name: Build worker and run integration tests
         run: |
           worker-build --release
-          printf 'JWT_SECRET=ci-only-test-secret-at-least-32-chars-long\nALLOW_DEV_BYPASS=1\n' > .dev.vars
+          ADMIN_TOK='ci-only-admin-token-at-least-32-chars-long'
+          printf 'JWT_SECRET=ci-only-test-secret-at-least-32-chars-long\nALLOW_DEV_BYPASS=1\nADMIN_TOKEN=%s\n' "$ADMIN_TOK" > .dev.vars
           wrangler d1 migrations apply sync-db --local
           wrangler dev --port 8787 --ip 127.0.0.1 > /tmp/wrangler.log 2>&1 &
           for i in $(seq 1 60); do curl -sf -o /dev/null http://127.0.0.1:8787/ && break; sleep 2; done
-          pip install websockets==17.4
-          python scripts/integration_test.py
+          pip install pytest==8.3.5 websockets==17.4
+          ADMIN_TOKEN="$ADMIN_TOK" pytest tests/integration -v
